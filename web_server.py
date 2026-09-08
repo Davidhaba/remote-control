@@ -50,6 +50,21 @@ def _download_url(variable, default):
     return url
 
 
+def _public_origin():
+    # Render terminates HTTPS before forwarding to the HTTP application. Use its
+    # deployment-provided URL, never arbitrary client-supplied forwarded headers.
+    default = os.environ.get('RENDER_EXTERNAL_URL', '') if os.environ.get('RENDER') == 'true' else ''
+    value = os.environ.get('RTC_PUBLIC_ORIGIN', default).strip()
+    if not value:
+        return None
+    parsed = urlsplit(value)
+    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
+            or parsed.path not in ('', '/') or parsed.query or parsed.fragment
+            or any(character.isspace() for character in value)):
+        raise ValueError('RTC_PUBLIC_ORIGIN must be an HTTPS origin, for example https://relay.example.com')
+    return value.rstrip('/')
+
+
 def _read_ice_servers():
     raw = os.environ.get('RTC_ICE_SERVERS', json.dumps(DEFAULT_ICE_SERVERS))
     try:
@@ -73,6 +88,7 @@ def _read_ice_servers():
 
 app = Flask(__name__)
 app.config.update(
+    PUBLIC_ORIGIN=_public_origin(),
     SECRET_KEY=os.environ.get('RTC_SECRET_KEY') or secrets.token_hex(32),
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE='Strict',
@@ -96,6 +112,7 @@ if os.environ.get('RTC_TRUST_PROXY') == '1':
 
 socketio = SocketIO(
     app, async_mode=ASYNC_MODE, logger=False, engineio_logger=False,
+    cors_allowed_origins=[app.config['PUBLIC_ORIGIN']] if app.config['PUBLIC_ORIGIN'] else None,
     max_http_buffer_size=128 * 1024, ping_interval=25, ping_timeout=20,
     http_compression=False,
 )
@@ -192,7 +209,8 @@ def protect_browser_api():
         if not request.is_json:
             return jsonify(error='JSON request required'), 415
         origin = request.headers.get('Origin')
-        if origin and origin.rstrip('/') != request.host_url.rstrip('/'):
+        expected_origin = app.config['PUBLIC_ORIGIN'] or request.host_url.rstrip('/')
+        if origin and origin.rstrip('/') != expected_origin:
             return jsonify(error='Origin is not allowed'), 403
     return None
 
