@@ -632,6 +632,7 @@ body.screen-active .connect-header {
     opacity: 1;
     transform: translateX(-50%) translateY(-4px);
     pointer-events: auto;
+    cursor: none;
 }
 
 .app-notice.loading {
@@ -899,6 +900,26 @@ body.screen-active .connect-header {
     text-decoration: none;
 }
 
+.setup-certificate {
+    margin-top: 14px;
+    padding: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 11px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+.setup-certificate summary {
+    color: #edf4f2;
+    cursor: pointer;
+    font-weight: 700;
+}
+
+.setup-certificate p {
+    margin: 10px 0 0;
+}
+
 .setup-command {
     display: block;
     width: fit-content;
@@ -1039,20 +1060,6 @@ body.screen-active .connect-header {
     inset: 0;
     transform-origin: 50% 50%;
     will-change: transform;
-}
-
-#screen {
-    display: block;
-    position: absolute;
-    inset: 0;
-    z-index: 2;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    object-position: center;
-    cursor: none;
-    background: transparent;
-    pointer-events: none;
 }
 
 #remoteVideo {
@@ -1519,7 +1526,6 @@ body:not(.screen-active) #screenHeader {
     flex-wrap: wrap;
 }
 
-#remoteCursorImg,
 #remoteCursorCircle {
     position: absolute;
     pointer-events: none;
@@ -1852,3 +1858,9 @@ body:not(.screen-active) #screenHeader {
         animation-iteration-count: 1 !important;
     }
 }
+.session-stats { margin: 12px 0; font-size: 12px; font-variant-numeric: tabular-nums; }
+.session-stats > div { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; }
+.session-stats dt { color: var(--muted); }
+.session-stats dd { margin: 0; text-align: right; }
+#hostStreamInfo { overflow-wrap: anywhere; line-height: 1.6; }
+#remoteVideo:focus-visible { outline: none; }
