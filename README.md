@@ -1,95 +1,175 @@
-# Remote Control 2 — браузер + нативний Windows-хост
+# Remote Control
 
-Керування Windows 10/11 x64 із браузера. Новий хост написаний на C#/.NET 10, а захоплення та H.264-кодування виконує нативний FFmpeg. Relay на Python публікує сторінку й узгоджує підключення; відео, звук і команди йдуть через WebRTC.
+Control a Windows PC from a desktop or mobile browser. Remote Control combines a C#/.NET host, a Python signaling relay, and a WebRTC browser client. FFmpeg captures and encodes the screen as H.264; system audio uses Opus.
 
-## Запуск готової збірки
+The relay serves the website, lists available hosts, and exchanges connection information. Screen video, audio, and input travel over WebRTC, directly between peers when possible or through a TURN server when required.
 
-1. Запустіть **оновлений** relay:
+## Features
 
-   ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\python.exe -m pip install -r requirements_web_server.txt
-   .\.venv\Scripts\python.exe web_server.py
-   ```
+- H.264 screen streaming with Desktop Duplication capture and hardware encoding through NVENC, QSV, AMF, or Media Foundation, depending on hardware and drivers. Software x264 is available as a fallback.
+- Separate data channels for mouse movement and reliable keyboard/button events, with automatic release of held inputs on disconnect.
+- Physical keyboard input, Unicode text, mouse dragging, and touch controls.
+- Windows system audio through WASAPI and Opus.
+- Adjustable quality, frame rate, and bitrate, with packet recovery and network adaptation.
+- Browser statistics for decoded FPS, bitrate, round-trip time, packet loss, jitter, and video buffering.
+- Portable Windows releases with the .NET runtime and FFmpeg included.
 
-2. На ПК, яким потрібно керувати, розпакуйте `release/RemoteControlHost.zip` і відкрийте EXE в папці `RemoteControlHost`, наприклад `RemoteControlHost_v2.0.0_b017_win64.exe`. Залиште `ffmpeg.exe` поруч. Стандартна адреса relay — `https://remote-control-ee7w.onrender.com`: у запиті адреси натисніть Enter, щоб використати її. Для локального тесту введіть `http://localhost:5000`. Пароль має містити щонайменше 8 символів.
+## Quick start
 
-3. У браузері відкрийте адресу цього relay, виберіть ПК та введіть пароль. У панелі Controls доступні якість, FPS, бітрейт, звук та виміряна статистика. Звук увімкніть кнопкою **System audio: Off**.
+The host requires Windows 10/11 x64. The controller needs a browser with WebRTC support.
 
-Python та окремий .NET runtime на керованому ПК не потрібні: portable-збірка містить runtime і FFmpeg. Для зупинки натисніть Ctrl+C у хості або закрийте його вікно. EXE підписаний самопідписаним сертифікатом `Remote Control Server`; його встановлення необов'язкове. У вікні **How to start** доступні завантаження ZIP, сертифіката та пояснення встановлення. Самопідпис не гарантує відсутності попереджень SmartScreen або антивіруса.
+1. Open the [default relay website](https://remote-control-ee7w.onrender.com), or use a self-hosted relay.
+2. On the PC to control, download `RemoteControlHost.zip` from **How to start** or the [host release](https://github.com/Davidhaba/remote-control/releases/tag/latest).
+3. Extract the entire ZIP and run the numbered host executable inside `RemoteControlHost`. Keep `ffmpeg.exe` beside it; FFmpeg is required for screen capture and encoding.
+4. Accept the default relay address or enter a different relay URL, then choose a password of at least eight characters.
+5. Open the same relay in the controlling browser, select the host, and enter its password. Use **Controls** to adjust streaming settings or enable system audio playback.
 
-Приклад запуску проти власного опублікованого relay:
+Keep the host running during the session. Press **Ctrl+C** or close its window to stop sharing. Python and a separate .NET installation are not required to run the portable host.
+
+Releases use a self-signed `Remote Control Server` certificate. The website provides the public certificate and installation instructions. Installing it is optional; trusting a self-signed certificate does not guarantee that SmartScreen or antivirus warnings will disappear.
+
+## Host options
+
+Run the downloaded executable with `--help` for usage. The filename below is an example; substitute the name from the downloaded release:
 
 ```powershell
-.\RemoteControlHost_v2.0.0_b017_win64.exe --relay https://your-relay.example --id office-pc
+.\RemoteControlHost_v2.0.0_b017_win64.exe --relay https://relay.example.com --id office-pc
 ```
 
-Адреса вище — приклад. Нова версія потребує одночасного оновлення хоста, relay і сторінки. Старий Python-хост і раніше опублікований relay несумісні з новим протоколом. Ця робота не розгортає сервер у хмарі автоматично.
+| Option | Purpose |
+| --- | --- |
+| `--relay URL` | Relay address. Defaults to `RELAY_URL`, or `https://remote-control-ee7w.onrender.com`. |
+| `--id ID` | Host identifier; defaults to the computer name. |
+| `--password-env NAME` | Read the password from the named environment variable. `RC_PASSWORD` is read automatically by default. |
+| `--password VALUE` | Supply a password directly. Prefer the prompt or an environment variable to avoid exposing it in the process command line. |
+| `--encoder NAME` | `auto`, `nvenc`, `qsv`, `amf`, `mf`, or `software`. Default: `auto`. |
+| `--ffmpeg PATH` | Path to FFmpeg. Defaults to `ffmpeg.exe` beside the host, then the system PATH. |
+| `--fps 15\|30\|60` | Initial frame rate. Default: `60`. |
+| `--bitrate KBPS` | Initial bitrate from `500` to `50000` Kbps. Default: `8000`. |
+| `--no-audio` / `--audio` | Disable or enable system audio capture. |
+| `--diagnose` | Probe local screen capture and encoders, then exit without connecting to a relay. |
+| `--test-source` | Use synthetic video and disable Windows input injection. Audio defaults to off in this mode. |
+| `--allow-insecure` | Permit an HTTP relay outside loopback for trusted test networks. |
+| `--help` | Display command-line help. |
 
-## Що змінилося
+To launch without interactive prompts in PowerShell:
 
-- Екран передається справжнім H.264-відеотреком. JPEG, Base64 та черга зображень у каналі керування прибрані.
-- Desktop Duplication, GPU-масштабування та NVENC / QSV / AMF / апаратний Media Foundation із реальною перевіркою запуску. Є резервний x264.
-- Окремий ненадійний канал для найновіших координат миші й надійний канал для клавіш/кнопок. Застарілі рухи не накопичуються.
-- Фізичні клавіші через SendInput, утримання модифікаторів, перетягування, Unicode-текст, сенсорне керування й автоматичне відпускання клавіш.
-- Системний звук WASAPI → Opus, адаптація бітрейту, NACK-відновлення втрачених пакетів, обмежені буфери та повтори.
-- FPS декодера, фактичний трафік, RTT, втрати, джитер і затримка відеобуфера показуються за статистикою браузера.
-- Relay перевіряє власника сокета та унікальний ідентифікатор сесії. Паролі хостів не зберігаються в історії браузера. Стандартна ICE-конфігурація містить Google STUN та надані власником Metered STUN/TURN.
+```powershell
+$env:RC_PASSWORD = 'replace-with-a-unique-password'
+.\RemoteControlHost_v2.0.0_b017_win64.exe --relay https://relay.example.com
+Remove-Item Env:RC_PASSWORD
+```
 
-## Збірка та діагностика
+For a custom variable, set `$env:REMOTE_HOST_PASSWORD` and pass `--password-env REMOTE_HOST_PASSWORD`. Replace the example password before use.
 
-Для збірки потрібні .NET 10 SDK, Python 3.13+ і FFmpeg для Windows із `ddagrab`. Python тут лише запускає збірку.
+## Run a relay
+
+The relay requires Python 3.13 or 3.14. From the repository root on Windows:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements_web_server.txt
+.\.venv\Scripts\python.exe web_server.py
+```
+
+Open `http://127.0.0.1:5000` and start the host with `--relay http://127.0.0.1:5000` for local use. The server binds to `0.0.0.0` by default; set `HOST=127.0.0.1` to restrict it to local access. `PORT` selects the listening port.
+
+With the listed dependencies, direct startup uses gevent. Production deployments need HTTPS and **one process/replica**, because discovery and session state are held in memory. The relay receives the connection password during authentication, so use a trusted relay and TLS endpoint. Host, relay, and browser client must use compatible protocol versions.
+
+See [relay deployment and protocol](docs/relay.md) for Linux/Gunicorn startup, reverse-proxy settings, cookies, registration controls, and download configuration.
+
+### STUN and TURN
+
+The default configuration contains two Google STUN endpoints, one Metered STUN endpoint, and four Metered TURN URLs with static credentials. STUN helps establish direct connections; TURN relays encrypted WebRTC traffic when direct connectivity fails. Service availability depends on valid credentials and available quota.
+
+For an independent deployment, configure its TURN service through `RTC_ICE_SERVERS` or `RTC_TURN_URLS` and the associated credential settings. `RTC_ICE_SERVERS` replaces the default list; `RTC_TURN_URLS` appends TURN servers. Both peers receive the relay's configuration. See the [ICE/TURN configuration reference](docs/relay.md#ice--turn-configuration).
+
+## Build a Windows release
+
+Build on Windows with the .NET 10 SDK, Python 3.13+, and a Windows FFmpeg distribution with `ddagrab` and H.264 encoders:
 
 ```powershell
 python build.py
-# Або вкажіть FFmpeg явно:
+# Or specify FFmpeg explicitly:
 python build.py --ffmpeg C:\Tools\ffmpeg\bin\ffmpeg.exe
 ```
 
-Результат: `release/RemoteControlHost/RemoteControlHost_v2.0.0_bNNN_win64.exe`, `release/RemoteControlHost.zip` та `release/RemoteControlCertificate.crt`. Номер береться з `release/build_number.txt` і збільшується на 1; нове значення зберігається лише після успішної публікації локального релізу. При значенні `16` наступний файл матиме `b017`, а FileVersion/ProductVersion — `2.0.0.17`. Поле OriginalFilename містить повну назву EXE. Одночасна друга збірка блокується, щоб уникнути однакових номерів.
+The build produces:
 
-Підпис SHA256 використовує приватний ключ у `Cert:\CurrentUser\My`, що відповідає наявному `release/RemoteControlCertificate.crt`. Якщо CRT ще немає, збірка шукає чинний сертифікат `CN=Remote Control Server` або створює самопідписаний сертифікат. Якщо наявний CRT не має приватного ключа чи прострочений, збірка зупиняється. Для свідомої заміни задайте `$env:RC_SIGNING_THUMBPRINT = 'ВІДБИТОК_ІНШОГО_СЕРТИФІКАТА'` і після збірки оновіть CRT у GitHub Release. Приватний ключ не експортується; сховища довірених сертифікатів автоматично не змінюються. Сервер часових позначок не використовується: чинність підпису залежить від строку дії сертифіката.
-
-ZIP містить EXE хоста, `ffmpeg.exe`, короткий `README.txt`, ліцензію програми та повідомлення про ліцензії залежностей. Технічні docs, `.nuspec`, JSON-звіти й допоміжний CMD не пакуються. FFmpeg потрібний для захоплення й кодування екрана. `remote_host.py` автоматично знаходить EXE з найбільшим номером версії/збірки.
-
-Сайт перенаправляє завантаження на GitHub Releases. Завантажте ZIP як `RemoteControlHost.zip` до релізу з тегом `latest`, а публічний CRT як `RemoteControlCertificate.crt` до релізу з тегом `certificate`. Збірка не завантажує файли на GitHub автоматично. Посилання можна змінити через `RTC_HOST_DOWNLOAD_URL` та `RTC_CERTIFICATE_DOWNLOAD_URL`; докладніше — [docs/relay.md](docs/relay.md).
-
-```powershell
-python remote_host.py --diagnose
-python remote_host.py --help
+```text
+release/
+  build_number.txt
+  RemoteControlCertificate.crt
+  RemoteControlHost.zip
+  RemoteControlHost/
+    RemoteControlHost_v2.0.0_bNNN_win64.exe
+    ffmpeg.exe
+    README.txt
+    LICENSE
+    licenses/
 ```
 
-`--diagnose` перевіряє захоплення та кодеки локально без підключення до relay і без запису екрана. За потреби виберіть `--encoder mf`, `--encoder nvenc`, `--encoder qsv`, `--encoder amf` або `--encoder software`. Доступні `--fps 15|30|60`, `--bitrate 8000`, `--no-audio`, `--ffmpeg PATH`.
+Each successful build increments `release/build_number.txt`. The executable name includes the build number, FileVersion and ProductVersion include it as the fourth version component, and OriginalFilename matches the EXE name. For example, build `17` has version `2.0.0.17`. The counter is saved after the release files are successfully replaced. Concurrent release builds are blocked.
 
-Для запуску без діалогу передайте адресу через `--relay`, а пароль — через змінну `RC_PASSWORD` або `--password-env NAME`. Не зберігайте пароль у репозиторії. Для зовнішнього relay потрібен HTTPS; `--allow-insecure` призначений лише для свідомого тестування довіреної локальної мережі.
+`--no-restore` is available when dependencies have already been restored. Omit it after deleting `obj`, `bin`, or package caches. Generated build directories do not belong in source control; preserve `release/build_number.txt` to continue a release sequence.
 
-## Інтернет і TURN
+### Release signing
 
-За замовчуванням налаштовано два Google STUN, Metered STUN та чотири Metered TURN URL (UDP, TCP, TLS) з наданими власником обліковими даними. STUN допомагає прямому з'єднанню; TURN ретранслює зашифрований WebRTC-трафік, якщо пряме з'єднання неможливе. Працездатність Metered залежить від чинності облікових даних і квоти сервісу. `RTC_ICE_SERVERS` замінює весь список, а `RTC_TURN_URLS` додає власні TURN-сервери. Повний опис: [docs/relay.md](docs/relay.md).
+`build.py` generates version resources through `tools/windows_version.py` and signs the executable with SHA256 Authenticode through `tools/sign_release.ps1` before packaging it.
 
-Relay зберігає стан у пам'яті: потрібен **один процес/replica**. Relay отримує пароль під час автентифікації, тому використовуйте довірений сервер. Перезапуск relay завершує сесії. Для постійного хостингу не використовуйте dev-сервер Flask.
+If `release/RemoteControlCertificate.crt` exists, its matching private key must be available in `Cert:\CurrentUser\My`. Without an existing CRT, the build reuses a valid `CN=Remote Control Server` code-signing certificate or creates a self-signed certificate. A missing key, expired certificate, or signing error stops the build.
 
-## Перевірки
+Set `RC_SIGNING_THUMBPRINT` to select a different code-signing certificate. Independent builds require their own signing key; the public CRT cannot be used to sign files. Only the public certificate is exported, and trusted certificate stores are not modified automatically. Signatures are not timestamped, so their validity depends on the certificate's validity period.
+
+### Publish release assets
+
+The default download routes redirect to assets in `Davidhaba/remote-control`:
+
+| Release tag | Asset name |
+| --- | --- |
+| `latest` | `RemoteControlHost.zip` |
+| `certificate` | `RemoteControlCertificate.crt` |
+
+Keep the ZIP asset name stable; the executable inside it carries the version and build number. Update the certificate asset whenever the signing certificate changes. Uploading assets is a separate step from building.
+
+Forks and self-hosted deployments can set `RTC_HOST_DOWNLOAD_URL` and `RTC_CERTIFICATE_DOWNLOAD_URL` to their own HTTPS asset URLs. The `latest` tag used here is a named release tag, not GitHub's automatic latest-release alias.
+
+## Development and validation
+
+`remote_host.py` is a compatibility launcher that finds the newest numbered executable in the local release directory. It does not capture or transmit media itself:
 
 ```powershell
+python remote_host.py --help
+python remote_host.py --diagnose
+```
+
+Install test dependencies into the relay environment, then run the relevant checks:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements_test.txt
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p test_relay.py -v
-python tests/test_frontend.py
+.\.venv\Scripts\python.exe tests/test_frontend.py
 dotnet run --project native/RemoteControlHost.MediaTests -c Release -- --video-smoke --audio-smoke
 ```
 
-Повний тест із реальним Chrome (потрібен `websocket-client` у тестовому Python-середовищі):
+Browser checks require installed Chrome or Edge. The end-to-end tests run a local relay, native host, and browser with synthetic video and Windows input injection disabled:
 
 ```powershell
 dotnet build native/RemoteControlHost -c Release
-.\.venv\Scripts\python.exe -m pip install -r requirements_test.txt
 .\.venv\Scripts\python.exe tests/test_e2e.py
 .\.venv\Scripts\python.exe tests/test_e2e.py --loss --audio
 ```
 
-Тест використовує синтетичний екран і вимикає введення у Windows. Він перевіряє декодування H.264 у браузері, підтвердження команд, зміну параметрів, паузу й повторне підключення. `--loss` додає контрольовані втрати пакетів. Звіти зберігаються в `.build/`.
+These checks cover decoding, command acknowledgements, stream settings, pause/resume, reconnection, and packet recovery. Reports are written to `.build/`. See [recorded validation results](docs/validation.md) for the test environment, measurements, and their scope.
 
-Ця версія підтримує один дисплей і одного контролера. UAC, екран блокування та вікна з вищими привілеями залишаються обмеженнями Windows. Перемикання параметрів кодека може коротко зупиняти відео. FPS і затримки залежать від драйверів, навантаження й мережі; RTT не дорівнює затримці «введення—екран». Порівняльного вимірювання з Chrome Remote Desktop не проведено.
+## Limitations
 
-Докладніше про тракт, перевірки й ліцензії залежностей: [docs/architecture.md](docs/architecture.md).
+The host supports one display and one controller at a time. Windows UAC, secure desktops, the lock screen, and applications running at higher privileges limit input delivery. Changing encoder settings may briefly interrupt video.
 
-Фактичні результати локальних тестів 720p/60 FPS і відновлення пакетів: [docs/validation.md](docs/validation.md).
+Performance depends on hardware, drivers, workload, and network conditions. Browser RTT measures network round-trip time, not total input-to-screen latency. The recorded local tests do not establish WAN performance or a comparison with Chrome Remote Desktop.
+
+## License and dependencies
+
+Project source is covered by [LICENSE](LICENSE). Dependencies retain their own licenses; portable releases include third-party notices and available license files. FFmpeg redistribution requires the corresponding source/build materials required by its distribution. SIPSorcery 10.0.16 includes an additional geographic use restriction.
+
+See [architecture and dependency references](docs/architecture.md) for implementation details and dependency information.

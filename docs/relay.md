@@ -1,6 +1,6 @@
 # Relay deployment and protocol
 
-The relay serves the browser page, discovers online hosts, verifies which sockets belong to a session, and exchanges SDP/ICE. Screen video, audio, and keyboard/mouse data go directly between browser and host over WebRTC. If NAT/firewalls prevent a direct connection, a separately configured TURN server carries encrypted WebRTC traffic. The HTTP relay is not a video transport.
+The relay serves the browser page, discovers online hosts, verifies which sockets belong to a session, and exchanges SDP/ICE. Screen video, audio, and keyboard/mouse data go directly between browser and host over WebRTC. If NAT/firewalls prevent a direct connection, a TURN server from the ICE configuration carries encrypted WebRTC traffic. The HTTP relay is not a video transport.
 
 ## Local launch
 
@@ -71,7 +71,7 @@ The page, HTTP APIs, and browser Socket.IO endpoint must share one origin. The r
 
 ## ICE / TURN configuration
 
-`GET /api/rtc-config` returns the browser-compatible object `{"iceServers":[...]}` with `Cache-Control: no-store`. The relay also includes that object as `rtc_config` in every host `request_session`. Both peers receive the same configuration. The default list in `web_server.py` includes all seven requested URLs, with the owner's supplied Metered credentials on each TURN entry:
+`GET /api/rtc-config` returns the browser-compatible object `{"iceServers":[...]}` with `Cache-Control: no-store`. The relay also includes that object as `rtc_config` in every host `request_session`. Both peers receive the same configuration. The default list in `web_server.py` contains seven Google and Metered URLs, with static Metered credentials on each TURN entry:
 
 - `stun:stun.l.google.com:19302`
 - `stun:stun1.l.google.com:19302`
@@ -81,7 +81,7 @@ The page, HTTP APIs, and browser Socket.IO endpoint must share one origin. The r
 - `turn:standard.relay.metered.ca:443`
 - `turns:standard.relay.metered.ca:443?transport=tcp`
 
-STUN discovers candidates for direct connections; TURN relays encrypted media when direct connectivity fails. Listing an endpoint does not guarantee service availability or quota. Existing deployment overrides still take precedence: remove an old `RTC_ICE_SERVERS` environment variable to use this new default list.
+STUN discovers candidates for direct connections; TURN relays encrypted media when direct connectivity fails. Listing an endpoint does not guarantee service availability or quota. An explicit `RTC_ICE_SERVERS` environment variable overrides the entire default list. Independent deployments should configure their own TURN service and credentials.
 
 | Variable | Meaning |
 | --- | --- |
@@ -117,11 +117,11 @@ The discovery endpoint intentionally lists online host IDs/names publicly to use
 
 Signals with missing/wrong nonces, wrong peer sockets, conflicting host IDs, or expired sessions are rejected. Session descriptions are capped at 96 KiB, ICE candidate strings at 8 KiB, and Socket.IO messages at 128 KiB. Each connection allows eight offers and 256 candidates per peer per negotiation. These limits apply to signaling only; WebRTC media and control never pass through this queue.
 
-The former Python host does not echo the new session nonce and cannot use this protocol. Use the native host built with this version of the browser and relay.
+Legacy Python hosts do not implement the session nonce required by this protocol. Use compatible versions of the native host, browser client, and relay.
 
 ## Download and checks
 
-Downloads remain HTTP 302 redirects to GitHub Releases; the relay does not store or proxy the binaries. Redirects use `Cache-Control: no-store`.
+Downloads use HTTP 302 redirects to GitHub Releases; the relay does not store or proxy the binaries. Redirects use `Cache-Control: no-store`.
 
 | Relay endpoint | Default GitHub asset |
 | --- | --- |
