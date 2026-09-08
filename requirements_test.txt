@@ -1,0 +1,2 @@
+-r requirements_web_server.txt
+websocket-client==1.9.0
