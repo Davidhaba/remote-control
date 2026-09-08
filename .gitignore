@@ -5,6 +5,9 @@ __pycache__/
 .mypy_cache/
 .vscode/
 logs/
-build.py
+.build/
+.packages/
+**/bin/
+**/obj/
 release/
 release/*
