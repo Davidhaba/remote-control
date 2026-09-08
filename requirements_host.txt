@@ -1,3 +1,0 @@
-# The native host needs no Python packages.
-# Build with the .NET 10 SDK: python build.py
-# The portable release includes its .NET runtime and FFmpeg.
