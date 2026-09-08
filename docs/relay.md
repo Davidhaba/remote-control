@@ -69,6 +69,12 @@ Set `RTC_TRUST_PROXY=1` only behind exactly one trusted proxy which overwrites t
 
 The page, HTTP APIs, and browser Socket.IO endpoint must share one origin. The relay uses same-origin Socket.IO protection, JSON-only POSTs, origin checks, and signed HttpOnly/SameSite=Strict cookies. Wildcard browser CORS is intentionally not enabled.
 
+### Public origin behind HTTPS proxies
+
+Set `RTC_PUBLIC_ORIGIN=https://relay.example.com` to the exact public website origin (no path or query) when HTTPS terminates at a reverse proxy. Both HTTP API and Socket.IO origin checks use this configured value, even if the backend receives HTTP. On Render, the default is automatically taken from `RENDER_EXTERNAL_URL` when `RENDER=true`; a custom domain can override it with `RTC_PUBLIC_ORIGIN`. These are [Render-provided environment variables](https://render.com/docs/environment-variables).
+
+Without a configured public origin, HTTP API checks compare against the request URL, including the proxy corrections enabled by `RTC_TRUST_PROXY`. An `Origin is not allowed` error behind HTTPS termination usually indicates that the public HTTPS origin is being compared with an internal HTTP URL. Configure the public origin instead of allowing all origins. Changing this setting requires a relay restart, not a host rebuild.
+
 ## ICE / TURN configuration
 
 `GET /api/rtc-config` returns the browser-compatible object `{"iceServers":[...]}` with `Cache-Control: no-store`. The relay also includes that object as `rtc_config` in every host `request_session`. Both peers receive the same configuration. The default list in `web_server.py` contains seven Google and Metered URLs, with static Metered credentials on each TURN entry:
