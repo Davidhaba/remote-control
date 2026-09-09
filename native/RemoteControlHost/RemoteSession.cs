@@ -61,6 +61,7 @@ public sealed class RemoteSession : IAsyncDisposable
         peer.OnVideoFormatsNegotiated += formats => videoPayload = formats.First(x => x.Codec == VideoCodecsEnum.H264).FormatID;
         peer.OnAudioFormatsNegotiated += formats => audioPayload = formats.First(x => x.Codec == AudioCodecsEnum.OPUS).FormatID;
         peer.onicecandidate += candidate => {
+            log(candidate is null ? "Local ICE gathering complete." : "Local ICE candidate generated.");
             if (candidate is not null) _ = SignalSafelyAsync("webrtc_candidate", new {
                 candidate = new { candidate = candidate.candidate.StartsWith("candidate:", StringComparison.Ordinal) ? candidate.candidate : "candidate:" + candidate.candidate,
                     sdpMid = (string?)null, sdpMLineIndex = 0 },
@@ -91,6 +92,7 @@ public sealed class RemoteSession : IAsyncDisposable
             if (offer.Text("type") != "offer" || sdp.Length is < 20 or > 200000)
                 throw new InvalidDataException("Invalid WebRTC offer.");
             var result = peer.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.offer, sdp = sdp });
+            log("Remote description: " + result);
             if (result != SetDescriptionResultEnum.OK) throw new InvalidOperationException("WebRTC offer rejected: " + result);
             lock (gate)
             {
@@ -107,6 +109,7 @@ public sealed class RemoteSession : IAsyncDisposable
                     if (offeredLines.Contains($"a=rtcp-fb:{format.ID} {feedback}")) videoSection.AddExtra($"a=rtcp-fb:{format.ID} {feedback}");
             answer.sdp = answerSdp.ToString();
             await peer.setLocalDescription(answer);
+            log("Local WebRTC answer created; sending to browser.");
             await relay.EmitAsync("webrtc_answer", new { browser_sid = BrowserSid, host_id = hostId, session_id = SessionId,
                 answer = new { type = "answer", sdp = answer.sdp } });
         }

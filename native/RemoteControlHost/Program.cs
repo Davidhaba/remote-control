@@ -9,34 +9,43 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        using var stop = new CancellationTokenSource();
+        using var console = new HostConsole(stop.Cancel);
+        HostTray? tray = null;
         try
         {
-            Console.OutputEncoding = Encoding.UTF8;
+            HostLog.Start(args.Contains("--debug"));
             var options = HostOptions.Parse(args);
-            if (options.Help) { Console.WriteLine(HostOptions.Usage); return 0; }
-            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("The host requires Windows 10/11 x64.");
+            HostLog.DebugEnabled = options.Debug;
+            if (!options.NoConsole) console.Show();
+            if (options.Help) { HostLog.Info(HostOptions.Usage); return 0; }
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("The host requires Windows 10 or later.");
             InputController.SetProcessDpiAwarenessContext(-4);
-            using var stop = new CancellationTokenSource();
-            Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
             if (options.Diagnose)
             {
-                var results = await VideoPipeline.DiagnoseAsync(options.Media, Log, stop.Token);
-                foreach (var result in results) Console.WriteLine($"{(result.Available ? "PASS" : "FAIL")} {result.Encoder}/{result.Capture}: {result.Detail}");
+                var results = await VideoPipeline.DiagnoseAsync(options.Media, HostLog.Info, stop.Token);
+                foreach (var result in results) HostLog.Info($"{(result.Available ? "PASS" : "FAIL")} {result.Encoder}/{result.Capture}: {result.Detail}");
                 return results.Any(x => x.Available) ? 0 : 2;
             }
-            if (!args.Contains("--relay") && Environment.GetEnvironmentVariable("RELAY_URL") is null && !Console.IsInputRedirected)
+            if (!options.NoConsole && !args.Contains("--relay") && Environment.GetEnvironmentVariable("RELAY_URL") is null && !Console.IsInputRedirected)
             {
                 Console.Write($"Relay URL [{HostOptions.DefaultRelay}]: ");
                 var relayUrl = Console.ReadLine();
                 if (!string.IsNullOrWhiteSpace(relayUrl)) options = HostOptions.Parse([.. args, "--relay", relayUrl.Trim()]);
             }
+            if (options.NoConsole && options.Password is null)
+                throw new ArgumentException("--no-console requires --password, --password-env NAME, or RC_PASSWORD. See the log file for startup errors.");
             var password = options.Password ?? ReadPassword();
+            HostLog.ProtectPassword(password);
             if (password.Length < 8) throw new ArgumentException("Use a password of at least 8 characters.");
             var passwordHash = SHA256.HashData(Encoding.UTF8.GetBytes(password));
             password = string.Empty;
             var version = typeof(Program).Assembly.GetName().Version;
-            Console.WriteLine($"Remote Control Host {version}\nHost ID: {options.Id}\nRelay: {options.Relay}\nCtrl+C stops sharing and releases all keys.");
-            if (options.Media.TestSource) Console.WriteLine("TEST MODE: synthetic video; Windows input injection is disabled.");
+            HostLog.Info($"Remote Control Host {version}; host: {options.Id}; relay: {options.Relay}");
+            HostLog.Info($"Logs: {HostLog.FilePath}");
+            HostLog.Debug($"PID: {Environment.ProcessId}; OS: {Environment.OSVersion}; runtime: {Environment.Version}; encoder: {options.Media.Encoder}; FPS: {options.Media.Fps}; bitrate: {options.Media.BitrateKbps}; audio: {options.Audio}");
+            if (options.Media.TestSource) HostLog.Info("TEST MODE: synthetic video; Windows input injection is disabled.");
+            if (!options.NoTray) tray = new HostTray(console, stop.Cancel);
             var delay = 1;
             while (!stop.IsCancellationRequested)
             {
@@ -46,12 +55,12 @@ internal static class Program
                     await relay.EmitAsync("register_host", new { host_id = options.Id, name = Environment.MachineName,
                         hostname = Environment.MachineName, address = options.Id, protocol = 2,
                         registration_token = Environment.GetEnvironmentVariable("RTC_HOST_REGISTRATION_TOKEN") });
-                    Log("Relay connected. Waiting for an authenticated browser."); delay = 1;
+                    HostLog.Info("Relay connected. Waiting for an authenticated browser."); delay = 1;
                 };
                 relay.Message += host.OnMessageAsync;
                 try { await relay.RunAsync(options.Relay, stop.Token); }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
-                catch (Exception ex) { Log("Relay connection lost: " + ex.Message); }
+                catch (Exception ex) { HostLog.Error("Relay connection lost", ex); }
                 await host.DisposeAsync();
                 if (!stop.IsCancellationRequested)
                 {
@@ -62,10 +71,17 @@ internal static class Program
                 }
             }
             CryptographicOperations.ZeroMemory(passwordHash);
+            HostLog.Info("Host stopped. Remote input released.");
             return 0;
         }
         catch (OperationCanceledException) { return 0; }
-        catch (Exception ex) { Console.Error.WriteLine("Error: " + ex.Message); return 1; }
+        catch (Exception ex)
+        {
+            if (!args.Contains("--no-console")) { try { console.Show(); } catch { } }
+            HostLog.Error("Host error", ex);
+            return 1;
+        }
+        finally { tray?.Dispose(); await HostLog.StopAsync(); }
     }
 
     private static string ReadPassword()
@@ -82,7 +98,17 @@ internal static class Program
             else if (!char.IsControl(key.KeyChar) && password.Length < 256) password.Append(key.KeyChar);
         }
     }
-    internal static void Log(string message) => Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
+    internal static void Log(string message)
+    {
+        // Encoder probing and routine transport changes are diagnostic details;
+        // capture/connection failures remain visible without --debug.
+        if (new[] { "Video capture failed:", "Audio capture failed:", "Audio encoding failed:",
+                    "Media error:", "Audio unavailable:", "Data channel:", "Signaling:",
+                    "Control command rejected:", "WebRTC: failed" }
+            .Any(prefix => message.StartsWith(prefix, StringComparison.Ordinal)))
+            HostLog.Error(message);
+        else HostLog.Debug(message);
+    }
 }
 
 internal sealed record HostOptions
@@ -95,12 +121,19 @@ internal sealed record HostOptions
     public bool Audio { get; init; } = true;
     public bool Diagnose { get; init; }
     public bool Help { get; init; }
+    public bool Debug { get; init; }
+    public bool NoConsole { get; init; }
+    public bool NoTray { get; init; }
     public const string Usage = """
-        RemoteControlHost.exe [options]
+        RemoteControlHost_win64.exe [options] (64-bit Windows)
+        RemoteControlHost_win32.exe [options] (32-bit Windows, x86 folder)
           --relay URL         Relay URL (default RELAY_URL or https://remote-control-ee7w.onrender.com)
           --id ID             Stable host ID (default computer name)
           --password-env NAME Read password from an environment variable (default RC_PASSWORD)
           --password VALUE    Password argument (prefer prompt or environment variable)
+          --debug             Detailed diagnostic console and file logging
+          --no-console        Start without a console; password must be supplied
+          --no-tray           Do not show the Windows tray icon
           --encoder NAME      auto, nvenc, qsv, amf, mf, software (default auto)
           --ffmpeg PATH       ffmpeg.exe (default alongside host, then PATH)
           --fps 15|30|60      Initial capture frame rate (default 60)
@@ -126,6 +159,8 @@ internal sealed record HostOptions
             string Value() => ++i < args.Length ? args[i] : throw new ArgumentException("Missing value for " + args[i - 1]);
             o = args[i] switch {
                 "--help" or "-h" => o with { Help = true }, "--relay" => o with { Relay = new Uri(Value()) },
+                "--debug" => o with { Debug = true }, "--no-console" => o with { NoConsole = true },
+                "--no-tray" => o with { NoTray = true },
                 "--id" => o with { Id = Value() }, "--password" => o with { Password = Value() },
                 "--password-env" => o with { Password = Environment.GetEnvironmentVariable(Value()) ?? throw new ArgumentException("Password environment variable is not set.") },
                 "--encoder" => o with { Media = o.Media with { Encoder = Value() } },
@@ -166,6 +201,7 @@ internal sealed class HostController : IAsyncDisposable
 
     public async Task OnMessageAsync(string name, JsonElement data)
     {
+        Program.Log("Relay event: " + name); // Never log payloads, passwords or SDP.
         if (data.ValueKind != JsonValueKind.Object || disposed) return;
         if (name == "request_session") { await RequestAsync(data); return; }
         var current = session;
@@ -178,7 +214,7 @@ internal sealed class HostController : IAsyncDisposable
     private async Task AcceptOfferAsync(RemoteSession current, JsonElement offer)
     {
         try { await current.OfferAsync(offer); }
-        catch (Exception ex) { Program.Log("Negotiation failed: " + ex.Message); await EndAsync(current, "negotiation_failed"); }
+        catch (Exception ex) { HostLog.Error("Negotiation failed", ex); await EndAsync(current, "negotiation_failed"); }
     }
     private async Task RequestAsync(JsonElement request)
     {
@@ -201,9 +237,10 @@ internal sealed class HostController : IAsyncDisposable
                 return;
             }
             var ice = ParseIce(request);
+            Program.Log($"Session configuration: {ice.Count} ICE URLs; audio: {options.Audio}; encoder: {options.Media.Encoder}");
             session = new RemoteSession(options.Id, sid, nonce, relay, ice, options.Media, options.Audio, Program.Log, EndAsync);
             await relay.EmitAsync("session_ready", new { browser_sid = sid, host_id = options.Id, session_id = nonce });
-            Program.Log("Browser authenticated. A single controller is allowed; Ctrl+C ends sharing.");
+            HostLog.Info("Browser authenticated. Remote session starting.");
         }
         finally { gate.Release(); }
     }
@@ -233,7 +270,7 @@ internal sealed class HostController : IAsyncDisposable
             await current.DisposeAsync();
             try { await relay.EmitAsync("session_ended", new { browser_sid = current.BrowserSid, host_id = options.Id,
                 session_id = current.SessionId, reason = reason }); } catch { }
-            Program.Log("Session ended: " + reason);
+            HostLog.Info("Session ended: " + reason);
         }
         finally { gate.Release(); }
     }
