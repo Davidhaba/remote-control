@@ -48,7 +48,7 @@
                     <div>
                         <div class="section-kicker">PRIVATE INVITATION</div>
                         <div class="card-title">Connect to a computer</div>
-                        <div class="card-subtitle">Paste the invitation link or the complete invitation code.</div>
+                        <div class="card-subtitle">Enter the invitation and the separate password provided by the host owner.</div>
                     </div>
                     <div class="card-pill">PRIVATE</div>
                 </div>
@@ -56,6 +56,9 @@
                     <label for="invitationInput">Invitation link or code</label>
                     <textarea id="invitationInput" rows="4" autocomplete="off" autocapitalize="off"
                         spellcheck="false" placeholder="Paste an invitation link or code" required></textarea>
+                        <label for="hostPassword">Host connection password</label>
+                        <input id="hostPassword" type="password" autocomplete="off" minlength="12" maxlength="128"
+                            required placeholder="Enter the password shared by the host owner">
                     <div id="invitationInfo" class="info-text subdued" aria-live="polite"></div>
                     <div class="controls">
                         <button class="btn btn-primary" id="invitationConnectButton" type="submit">
@@ -64,7 +67,7 @@
                     </div>
                 </form>
                 <div id="savedInvitations" class="saved-invitations" aria-label="Saved invitations"></div>
-                <p class="info-text subdued">Only use an invitation you trust. New invitations expire after 24 hours; the owner can revoke them at any time. The owner may need to approve each connection.</p>
+                <p class="info-text subdued">The password is verified by the host using OPAQUE and is not sent to the relay as plain text. The owner may still need to approve the connection.</p>
             </section>
         </main>
     </div>

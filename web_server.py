@@ -720,7 +720,7 @@ def opaque_login_finish():
     with state_lock:
         result = current['connect_result']
         if result == 'denied':
-            return jsonify(error='Invitation authentication or owner approval failed'), 401
+            return jsonify(error='Invitation or host password was incorrect, or the owner denied the request'), 401
         if result != 'ready' or browser_sessions.get(browser_sid) is not current:
             return jsonify(error='Session ended before connection completed'), 503
         return jsonify(status='connected', **_envelope(current))

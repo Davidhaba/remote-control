@@ -78,7 +78,7 @@ function parseInvitation(value) {
         || invitationRelay.search || invitationRelay.hash || invitationRelay.username || invitationRelay.password) {
         throw new Error('This invitation belongs to a different relay than this client.');
     }
-    return { ...invitation, token };
+    return { ...invitation, requireOwnerApproval: invitation.requireOwnerApproval !== false, token };
 }
 
 function bytesToBase64Url(bytes) {
@@ -487,6 +487,7 @@ let keyboardTabSwitchTimer = null;
 let activeSessionId = null;
 let activeSessionKey = null;
 let retryInvitation = null;
+let retryPassword = '';
 let invitationSubmitting = false;
 const SAVED_INVITATIONS_KEY = 'remoteControl.savedInvitations.v1';
 const MAX_SAVED_INVITATIONS = 12;
@@ -822,11 +823,16 @@ function startConnectAttemptTimer(address, attemptId) {
 async function submitInvitation(event) {
     event.preventDefault();
     const input = document.getElementById('invitationInput');
+    const passwordInput = document.getElementById('hostPassword');
     const info = document.getElementById('invitationInfo');
     try {
         const invitation = parseInvitation(input.value);
+        const password = passwordInput?.value || '';
+        if (password.length < 12 || password.length > 128 || /[\u0000-\u001f\u007f]/.test(password)) {
+            throw new Error('Enter the host password (12–128 characters).');
+        }
         if (info) info.textContent = `Connecting to ${invitation.hostName || invitation.hostId}...`;
-        await connectUsingInvitation(invitation);
+        await connectUsingInvitation(invitation, password);
     } catch (error) {
         if (info) info.textContent = error.message || 'Could not use this invitation.';
         showNotice(error.message || 'Could not use this invitation.', 'error');
@@ -860,13 +866,22 @@ async function disconnectPendingInvitation(sessionId) {
     }
 }
 
-async function connectUsingInvitation(invitation) {
+function createOpaqueCredential(invitationCode, password) {
+    return `${invitationCode}:${password}`;
+}
+
+async function connectUsingInvitation(invitation, password) {
     if (!invitation || typeof invitation.token !== 'string') throw new Error('Invalid invitation.');
+    if (typeof password !== 'string' || password.length < 12 || password.length > 128
+        || /[\u0000-\u001f\u007f]/.test(password)) {
+        throw new Error('Enter the host password (12–128 characters).');
+    }
     if (!socket.connected) await waitForSocketConnection();
     if (invitationSubmitting) return;
     invitationSubmitting = true;
     activeSessionKey = null;
     retryInvitation = invitation;
+    retryPassword = password;
     selectedHost = invitation.hostId;
     hideConnectionOverlay();
     const attemptId = ++connectAttemptId;
@@ -880,7 +895,8 @@ async function connectUsingInvitation(invitation) {
     try {
         const { client, ready } = await opaqueClientModule;
         await ready;
-        const login = client.startLogin({ password: invitation.code });
+        const opaqueCredential = createOpaqueCredential(invitation.code, password);
+        const login = client.startLogin({ password: opaqueCredential });
         const challengeResponse = await apiFetch('/api/opaque/start', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -899,7 +915,7 @@ async function connectUsingInvitation(invitation) {
         const finish = client.finishLogin({
             clientLoginState: login.clientLoginState,
             loginResponse: challenge.login_response,
-            password: invitation.code,
+            password: opaqueCredential,
             keyStretching: OPAQUE_KEY_STRETCHING,
         });
         if (!finish || finish.serverStaticPublicKey !== invitation.serverPublicKey) {
@@ -921,9 +937,11 @@ async function connectUsingInvitation(invitation) {
         const result = await finishResponse.json();
         if (!finishResponse.ok || result.status !== 'connected') {
             activeSessionKey = null;
-            throw new Error(result.error || 'The host did not approve the connection.');
+            throw new Error(result.error || 'The password was rejected or the host owner did not approve the connection.');
         }
         saveSavedInvitation(invitation);
+        const passwordInput = document.getElementById('hostPassword');
+        if (passwordInput) passwordInput.value = '';
     } catch (error) {
         if (pendingSessionId) await disconnectPendingInvitation(pendingSessionId);
         if (attemptId === connectAttemptId) {
@@ -934,6 +952,7 @@ async function connectUsingInvitation(invitation) {
             const info = document.getElementById('invitationInfo');
             if (info) info.textContent = error.message || 'Could not connect using this invitation.';
         }
+        retryPassword = '';
         activeSessionKey = null;
     } finally {
         invitationSubmitting = false;
@@ -1005,7 +1024,7 @@ async function retryConnection() {
             body: JSON.stringify({ socket_id: socket.id, session_id: endedSessionId })
         });
         suppressConnectionOverlay = false;
-        await connectUsingInvitation(retryInvitation);
+        await connectUsingInvitation(retryInvitation, retryPassword);
     } catch (err) {
         console.error('[browser] retry request failed', err);
         suppressConnectionOverlay = false;
@@ -2009,6 +2028,9 @@ function disconnectAndBack() {
     } catch (e) { }
     isConnected = false;
     retryInvitation = null;
+    retryPassword = '';
+    const hostPassword = document.getElementById('hostPassword');
+    if (hostPassword) hostPassword.value = '';
     hideConnectionOverlay();
     switchMainView('connect');
     showNotice('', 'info');

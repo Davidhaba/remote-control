@@ -318,6 +318,24 @@ body.screen-active .connect-header {
     outline-offset: 1px;
 }
 
+#hostPassword {
+    display: block;
+    width: 100%;
+    min-height: 44px;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    border: 1px solid rgba(134, 148, 149, 0.24);
+    border-radius: 10px;
+    background: rgba(15, 22, 23, 0.8);
+    color: var(--text);
+    font: inherit;
+}
+
+#hostPassword:focus {
+    outline: 2px solid rgba(99, 211, 177, 0.55);
+    outline-offset: 1px;
+}
+
 .saved-invitations {
     display: flex;
     flex-direction: column;

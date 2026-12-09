@@ -21,8 +21,8 @@ The host targets Windows 10 or later. Releases can include x64 and x86 hosts in 
 1. Open the [default relay website](https://remote-control-ee7w.onrender.com), or use a self-hosted relay.
 2. On the PC to control, download `RemoteControlHost.zip` from **How to start** or the [host release](https://github.com/Davidhaba/remote-control/releases/tag/latest).
 3. Extract the entire ZIP. On 64-bit Windows, run `RemoteControlHost_win64.exe` inside `RemoteControlHost`. On 32-bit Windows, open `x86` and run `RemoteControlHost_win32.exe`. Keep each host beside its matching `ffmpeg.exe` and any included DLLs; FFmpeg is required for screen capture and encoding.
-4. In the host window, choose **Manage invitations** and select one-time or reusable access. Share the generated link or complete code privately.
-5. Open the same relay website and paste the invitation, or open its link. New invitations expire after 24 hours unless revoked earlier. The owner can require approval for every connection. Use **Controls** to adjust streaming settings or enable system audio playback.
+4. In the host window, note the generated connection password (or set one with `--password`). Choose **Manage invitations** and create a one-time or reusable invitation. Share the invitation link and password separately.
+5. Open the same relay website, enter the invitation and password, then connect. New invitations expire after 24 hours unless revoked earlier. Each invitation can require host approval; the owner can choose **Always allow** for that invitation. Use **Controls** to adjust streaming settings or enable system audio playback.
 
 After a successful connection, the browser can save the invitation on this device for quick reuse. It is stored in browser local storage; it is a bearer credential and must not be left in a shared browser profile.
 
@@ -46,9 +46,10 @@ Run the downloaded executable with `--help` for usage:
 | --- | --- |
 | `--relay URL` | Relay address. Defaults to `RELAY_URL`, or `https://remote-control-ee7w.onrender.com`. |
 | `--id ID` | Host identifier; defaults to the computer name. |
+| `--password TEXT` | Host connection password. Defaults to a cryptographically random password generated at startup and shown in the host window. Custom passwords must be 12–128 characters and contain no control characters. |
 | `--debug` | Enable detailed diagnostic logging in log files. Without it, only startup, session status, and errors are logged. |
-| `--no-tray` | Disable the host window and Windows tray icon. Both are shown by default. |
-| `--require-owner-approval` / `--no-owner-approval` | Require or disable per-connection owner approval. Approval is enabled by default and can also be changed in the tray menu. |
+| `--no-window` | Keep the tray icon but hide the host dashboard at startup. Open it later from the tray menu. |
+| `--no-tray` | Disable both the host window and Windows tray icon. |
 | `--encoder NAME` | `auto`, `nvenc`, `qsv`, `amf`, `mf`, or `software`. Default: `auto`. |
 | `--ffmpeg PATH` | Path to FFmpeg. Defaults to `ffmpeg.exe` beside the host, then the system PATH. |
 | `--fps 15\|30\|60` | Initial frame rate. Default: `60`. |
@@ -60,9 +61,7 @@ Run the downloaded executable with `--help` for usage:
 | `--allow-insecure` | Permit an HTTP relay outside loopback for trusted test networks. |
 | `--help` | Display command-line help. |
 
-Without the host window and tray icon, there is no invitation-management or owner-approval UI. A headless host using
-pre-created invitations must explicitly disable approval with `--no-owner-approval`; do so only when
-unattended access is intended and the host is appropriately secured.
+With `--no-tray`, there is no invitation-management or owner-approval UI. A host started this way can use pre-created invitations only when their per-invitation approval setting allows it. `--no-window` keeps the tray icon and all tray actions available while hiding only the dashboard at startup.
 
 The host creates a stable OPAQUE identity on first launch and protects its private setup with Windows DPAPI
 for the current Windows user. Invitation codes are random, high-entropy secrets; OPAQUE authenticates them
@@ -73,11 +72,13 @@ the browser code. When the relay itself serves the page, its operator remains tr
 
 ### Background mode and logs
 
-The host window shows relay connection status, host ID, relay URL, and the approval setting. It provides buttons to manage invitations, open logs, and exit. Closing the window hides it; double-click the tray icon or select **Open host window** to show it again. The tray menu also provides invitation management, approval settings, logs, and **Exit**. The host does not open a console; diagnostic details are written to log files.
+The host window shows relay connection status, host ID, relay URL, and the connection password with a copy button. Share the password separately from invitation links. Closing the window hides it; double-click the tray icon or select **Open window** to show it again. The tray menu provides invitation management, logs, and **Exit**. The host does not open a console; diagnostic details are written to log files.
 
-The host window and tray icon are available by default. Add `--debug` to write detailed diagnostics to the log files. Add `--no-tray` to run headlessly without the window or icon; use Task Manager or the launching process supervisor to stop it. Background mode does not install a service or enable automatic startup.
+The host window and tray icon are available by default. Add `--debug` to write detailed diagnostics to the log files. Add `--no-window` to start with the dashboard hidden while keeping the tray icon; select **Open window** to show it. Add `--no-tray` to run without either interface; use Task Manager or the launching process supervisor to stop it. Background mode does not install a service or enable automatic startup.
 
-Logs are stored in `%LOCALAPPDATA%\Temp\RemoteControlHost\logs`. Log filenames include the timestamp and process ID. Files rotate at approximately 5 MB, with up to five rotated parts per running instance; older files are pruned at startup. Debug output includes encoder selection, connection events, ICE negotiation progress, and exception details. Invitation codes, raw signaling payloads, SDP, and remote keystrokes are not intentionally logged.
+Logs are stored in `%LOCALAPPDATA%\Temp\RemoteControlHost\logs`. Log filenames include the timestamp and process ID. Files rotate at approximately 5 MB, with up to five rotated parts per running instance; older files are pruned at startup. Debug output includes encoder selection, connection events, ICE negotiation progress, and exception details. Invitation codes, connection passwords, raw signaling payloads, SDP, and remote keystrokes are not intentionally logged.
+
+The browser combines the invitation secret and host password into an OPAQUE credential. The password is not sent to or stored by the relay in plain text. A generated password changes when the host restarts; share the currently displayed password with the intended controller. A custom `--password` is visible in the host process command line while it runs, so use it only on a trusted PC and avoid exposing it in shared scripts.
 
 ## Run a relay
 
