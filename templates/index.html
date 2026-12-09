@@ -273,6 +273,12 @@
             </div>
             <div id="accountLoggedIn" hidden>
                 <p class="modal-copy">Signed in as <strong id="accountEmailDisplay"></strong></p>
+                <div id="accountUnlockPanel" hidden>
+                    <p class="modal-copy">Enter your account password to unlock and sync your encrypted cloud PCs.</p>
+                    <label for="accountUnlockPassword">Account password</label>
+                    <input id="accountUnlockPassword" type="password" autocomplete="current-password" minlength="12" maxlength="128">
+                    <button type="button" class="btn btn-primary" onclick="accountUnlock()">Unlock saved PCs</button>
+                </div>
                 <div id="cloudInvitationList" class="saved-invitations"></div>
                 <div class="account-actions">
                     <button type="button" class="btn btn-ghost" onclick="accountRevokeSessions()">Sign out other devices</button>

@@ -146,8 +146,8 @@ async function accountRegister() {
         accountToken = result.account_token;
         accountMasterKey = keys.aesKey;
         localStorage.setItem(ACCOUNT_TOKEN_KEY, accountToken);
-        await accountRefresh();
-        if (status) status.textContent = 'Account created.';
+        const refreshed = await accountRefresh();
+        if (status && refreshed) status.textContent = 'Account created.';
     } catch (error) {
         if (status) status.textContent = error.message || 'Could not create the account.';
     }
@@ -172,10 +172,38 @@ async function accountLogin() {
         accountToken = result.account_token;
         accountMasterKey = keys.aesKey;
         localStorage.setItem(ACCOUNT_TOKEN_KEY, accountToken);
-        await accountRefresh();
-        if (status) status.textContent = 'Signed in.';
+        const refreshed = await accountRefresh();
+        if (status && refreshed) status.textContent = 'Signed in.';
     } catch (error) {
         if (status) status.textContent = error.message || 'Could not sign in.';
+    }
+}
+
+async function accountUnlock() {
+    const email = document.getElementById('accountEmailDisplay')?.textContent.trim().toLowerCase();
+    const passwordInput = document.getElementById('accountUnlockPassword');
+    const password = passwordInput?.value || '';
+    const status = document.getElementById('accountStatus');
+    try {
+        const saltResponse = await apiFetch(`/api/account/kdf-salt?email=${encodeURIComponent(email)}`);
+        const saltResult = await saltResponse.json();
+        if (!saltResponse.ok) throw new Error(saltResult.error || 'Account not found.');
+        const keys = await deriveAccountKeys(password, saltResult.kdf_salt);
+        const response = await apiFetch('/api/account/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password_verifier: keys.verifier }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not unlock saved PCs.');
+        accountToken = result.account_token;
+        accountMasterKey = keys.aesKey;
+        localStorage.setItem(ACCOUNT_TOKEN_KEY, accountToken);
+        if (passwordInput) passwordInput.value = '';
+        const refreshed = await accountRefresh();
+        if (status && refreshed) status.textContent = 'Saved PCs unlocked.';
+    } catch (error) {
+        if (status) status.textContent = error.message || 'Could not unlock saved PCs.';
     }
 }
 
@@ -240,14 +268,16 @@ async function accountDelete() {
 async function accountRefresh() {
     const loggedOut = document.getElementById('accountLoggedOut');
     const loggedIn = document.getElementById('accountLoggedIn');
+    const unlockPanel = document.getElementById('accountUnlockPanel');
     const buttonText = document.getElementById('accountButtonText');
     const emailDisplay = document.getElementById('accountEmailDisplay');
     if (!accountToken) accountToken = localStorage.getItem(ACCOUNT_TOKEN_KEY) || '';
     if (!accountToken) {
         if (loggedOut) loggedOut.hidden = false;
         if (loggedIn) loggedIn.hidden = true;
+        if (unlockPanel) unlockPanel.hidden = true;
         if (buttonText) buttonText.textContent = 'Account';
-        return;
+        return false;
     }
     try {
         const response = await apiFetch('/api/account/me', {
@@ -257,42 +287,56 @@ async function accountRefresh() {
         if (!response.ok) throw new Error(result.error || 'Account session expired.');
         if (loggedOut) loggedOut.hidden = true;
         if (loggedIn) loggedIn.hidden = false;
+        if (unlockPanel) unlockPanel.hidden = Boolean(accountMasterKey);
         if (buttonText) buttonText.textContent = 'Cloud account';
         if (emailDisplay) emailDisplay.textContent = result.account.email;
+        let syncSucceeded = true;
         if (accountMasterKey) {
             for (const invitation of loadSavedInvitations()) {
-                await saveCloudInvitation(invitation);
+                try {
+                    await saveCloudInvitation(invitation);
+                } catch (error) {
+                    const status = document.getElementById('accountStatus');
+                    if (status) status.textContent = `Could not sync saved PCs: ${error.message}`;
+                    syncSucceeded = false;
+                    break;
+                }
             }
         }
-        await renderCloudInvitations();
-    } catch {
+        const cloudLoaded = await renderCloudInvitations();
+        return cloudLoaded && syncSucceeded;
+    } catch (error) {
         accountToken = '';
+        accountMasterKey = null;
         localStorage.removeItem(ACCOUNT_TOKEN_KEY);
         if (loggedOut) loggedOut.hidden = false;
         if (loggedIn) loggedIn.hidden = true;
+        if (unlockPanel) unlockPanel.hidden = true;
         if (buttonText) buttonText.textContent = 'Account';
+        const status = document.getElementById('accountStatus');
+        if (status) status.textContent = error.message || 'Could not refresh the account.';
+        return false;
     }
 }
 
 async function saveCloudInvitation(invitation) {
-    if (!accountToken || !accountMasterKey || !invitation?.token) return;
-    try {
-        const encrypted = await encryptInvitationToken(invitation.token);
-        await apiFetch('/api/account/invitations', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json', ...accountHeaders() },
-            body: JSON.stringify({
-                invitation_id: invitation.invitationId,
-                host_id: invitation.hostId,
-                host_name: invitation.hostName || invitation.hostId,
-                expires_at: invitation.expiresAtUtc || null,
-                ciphertext: encrypted.ciphertext,
-                nonce: encrypted.nonce,
-            }),
-        });
-    } catch (error) {
-        if (window.RC_VERBOSE) console.warn('Could not save invitation in account', error);
-    }
+    if (!accountToken || !accountMasterKey || !invitation?.token) return false;
+    const encrypted = await encryptInvitationToken(invitation.token);
+    const response = await apiFetch('/api/account/invitations', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...accountHeaders() },
+        body: JSON.stringify({
+            invitation_id: invitation.invitationId,
+            host_id: invitation.hostId,
+            host_name: invitation.hostName || invitation.hostId,
+            expires_at: invitation.expiresAtUtc || null,
+            ciphertext: encrypted.ciphertext,
+            nonce: encrypted.nonce,
+        }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Could not save this PC to the cloud.');
+    return true;
 }
 
 async function removeCloudInvitation(invitationId) {
@@ -305,13 +349,22 @@ async function removeCloudInvitation(invitationId) {
 
 async function renderCloudInvitations() {
     const container = document.getElementById('cloudInvitationList');
-    if (!container) return;
+    if (!container) return true;
     container.replaceChildren();
-    if (!accountToken) return;
+    if (!accountToken) return true;
     try {
         const response = await apiFetch('/api/account/invitations', { headers: accountHeaders() });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Could not load saved PCs.');
+        if (!result.invitations?.length) {
+            const empty = document.createElement('p');
+            empty.className = 'info-text subdued';
+            empty.textContent = !accountMasterKey && loadSavedInvitations().length
+                ? 'Unlock your account to sync locally saved PCs.'
+                : 'No PCs saved to this account yet.';
+            container.append(empty);
+            return true;
+        }
         for (const item of result.invitations || []) {
             const row = document.createElement('div');
             row.className = 'saved-invitation';
@@ -325,7 +378,7 @@ async function renderCloudInvitations() {
             detail.className = 'saved-invitation-detail';
             detail.textContent = accountMasterKey
                 ? 'Encrypted invitation available'
-                : 'Sign in again to unlock this invitation';
+                : 'Enter your account password to unlock';
             main.append(name, detail);
             main.disabled = !accountMasterKey;
             main.addEventListener('click', async () => {
@@ -353,9 +406,11 @@ async function renderCloudInvitations() {
             row.append(main, remove);
             container.append(row);
         }
+        return true;
     } catch (error) {
         const status = document.getElementById('accountStatus');
         if (status) status.textContent = error.message;
+        return false;
     }
 }
 
@@ -399,7 +454,17 @@ function saveSavedInvitation(invitation) {
         return;
     }
     renderSavedInvitations();
-    saveCloudInvitation(invitation).catch(() => {});
+    if (accountToken && !accountMasterKey) {
+        const status = document.getElementById('accountStatus');
+        if (status) status.textContent = 'Saved on this device. Enter your account password to sync it to the cloud.';
+        return Promise.resolve(false);
+    }
+    if (!accountToken || !accountMasterKey) return Promise.resolve(false);
+    return saveCloudInvitation(invitation).then(() => true).catch(error => {
+        const status = document.getElementById('accountStatus');
+        if (status) status.textContent = `Saved locally, but cloud sync failed: ${error.message}`;
+        return false;
+    });
 }
 
 function removeSavedInvitation(invitationId) {
