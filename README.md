@@ -2,7 +2,7 @@
 
 Control a Windows PC from a desktop or mobile browser. Remote Control combines a C#/.NET host, a Python signaling relay, and a WebRTC browser client. FFmpeg captures and encodes the screen as H.264; system audio uses Opus.
 
-The relay serves the website and exchanges invitation-authentication and WebRTC signaling messages. Hosts are not publicly listed. Screen video, audio, and input travel over WebRTC, directly between peers when possible or through a TURN server when required.
+The relay serves the website and exchanges invitation-authentication and WebRTC signaling messages. Hosts are not publicly listed; a temporary 12-digit PC ID can find one host while it is connected. Screen video, audio, and input travel over WebRTC, directly between peers when possible or through a TURN server when required.
 
 ## Features
 
@@ -21,8 +21,8 @@ The host targets Windows 10 or later. Releases can include x64 and x86 hosts in 
 1. Open the [default relay website](https://remote-control-ee7w.onrender.com), or use a self-hosted relay.
 2. On the PC to control, download `RemoteControlHost.zip` from **How to start** or the [host release](https://github.com/Davidhaba/remote-control/releases/tag/latest).
 3. Extract the entire ZIP. On 64-bit Windows, run `RemoteControlHost_win64.exe` inside `RemoteControlHost`. On 32-bit Windows, open `x86` and run `RemoteControlHost_win32.exe`. Keep each host beside its matching `ffmpeg.exe` and any included DLLs; FFmpeg is required for screen capture and encoding.
-4. In the host window, note the generated connection password (or set one with `--password`). Choose **Manage invitations** and create a one-time or reusable invitation. Share the invitation link and password separately.
-5. Open the same relay website, enter the invitation and password, then connect. New invitations expire after 24 hours unless revoked earlier. Each invitation can require host approval; the owner can choose **Always allow** for that invitation. Use **Controls** to adjust streaming settings or enable system audio playback.
+4. In the host window, note the generated connection password (or set one with `--password`). When connected to the relay, the window and tray menu show a temporary 12-digit PC ID for manual lookup. For long-term access, choose **Manage invitations** and create a one-time or reusable invitation; share its link and the password separately.
+5. Open the same relay website and enter either the invitation or the temporary PC ID, then enter the host password. The PC ID only locates the online host; it expires when the host disconnects from the relay. New invitations expire after 24 hours unless revoked earlier. Each invitation can require host approval; the owner can choose **Always allow** for that invitation. Use **Controls** to adjust streaming settings or enable system audio playback.
 
 After a successful connection, the browser can save the invitation on this device for quick reuse. It is stored in browser local storage; it is a bearer credential and must not be left in a shared browser profile.
 

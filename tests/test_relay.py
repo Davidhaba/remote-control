@@ -26,7 +26,8 @@ class RelayTests(unittest.TestCase):
         with relay.state_lock:
             for mapping in (relay.registered_hosts, relay.host_socket_ids,
                             relay.browser_sessions, relay.socket_owners,
-                            relay.connection_attempts, relay.account_attempts):
+                            relay.connection_attempts, relay.relay_code_hosts,
+                            relay.relay_lookup_attempts, relay.account_attempts):
                 mapping.clear()
             relay.active_socket_ids.clear()
         self.pool = ThreadPoolExecutor(max_workers=2)
@@ -34,8 +35,40 @@ class RelayTests(unittest.TestCase):
         self.http, self.browser, self.sid = self.new_browser()
         self.host = relay.socketio.test_client(relay.app)
         self.clients.append(self.host)
-        ack = self.host.emit('register_host', {'host_id': 'desktop', 'name': 'Desktop'}, callback=True)
+        ack = self.host.emit('register_host', {
+            'host_id': 'desktop', 'host_name': 'Desktop', 'server_public_key': 'A' * 43,
+        }, callback=True)
         self.assertEqual(ack['status'], 'registered')
+        self.relay_code = ack['relay_code']
+
+    def test_temporary_pc_id_resolves_and_expires_on_host_disconnect(self):
+        self.assertRegex(self.relay_code, r'^[0-9]{12}$')
+        found = self.http.get(f'/api/relay/lookup/{self.relay_code}')
+        self.assertEqual(found.status_code, 200)
+        self.assertEqual(found.get_json(), {
+            'relay_code': self.relay_code,
+            'host_id': 'desktop',
+            'host_name': 'Desktop',
+            'server_public_key': 'A' * 43,
+        })
+        self.host.disconnect()
+        expired = self.http.get(f'/api/relay/lookup/{self.relay_code}')
+        self.assertEqual(expired.status_code, 404)
+
+    def test_temporary_pc_id_lookup_is_rate_limited(self):
+        with patch.object(relay, 'RELAY_LOOKUPS_PER_MINUTE', 1):
+            first = self.http.get(f'/api/relay/lookup/{self.relay_code}')
+            second = self.http.get(f'/api/relay/lookup/{self.relay_code}')
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(second.headers['Retry-After'], '60')
+
+    def test_legacy_host_registration_keeps_existing_invitation_support(self):
+        legacy = relay.socketio.test_client(relay.app)
+        self.clients.append(legacy)
+        ack = legacy.emit('register_host', {'host_id': 'legacy-host'}, callback=True)
+        self.assertEqual(ack['status'], 'registered')
+        self.assertNotIn('relay_code', ack)
 
     def test_client_origin_must_be_an_exact_https_origin(self):
         with patch.dict(os.environ, {'RTC_CLIENT_ORIGIN': 'https://client.example.test'}):
@@ -442,16 +475,22 @@ class RelayTests(unittest.TestCase):
     def test_host_identity_cannot_be_replaced_while_online(self):
         second = relay.socketio.test_client(relay.app)
         self.clients.append(second)
-        self.assertIn('error', second.emit('register_host', {'host_id': 'desktop'}, callback=True))
-        self.assertIn('error', self.host.emit('register_host', {'host_id': 'new-id'}, callback=True))
+        registration = {'host_name': 'Other', 'server_public_key': 'B' * 43}
+        self.assertIn('error', second.emit(
+            'register_host', {'host_id': 'desktop', **registration}, callback=True))
+        self.assertIn('error', self.host.emit(
+            'register_host', {'host_id': 'new-id', **registration}, callback=True))
         self.assertEqual(len(relay.registered_hosts), 1)
 
     def test_optional_registration_token(self):
         relay.app.config['HOST_REGISTRATION_TOKEN'] = 'test-secret'
         second = relay.socketio.test_client(relay.app)
         self.clients.append(second)
-        self.assertIn('error', second.emit('register_host', {'host_id': 'new'}, callback=True))
-        ack = second.emit('register_host', {'host_id': 'new', 'registration_token': 'test-secret'}, callback=True)
+        registration = {'host_id': 'new', 'host_name': 'New', 'server_public_key': 'C' * 43}
+        self.assertIn('error', second.emit('register_host', registration, callback=True))
+        ack = second.emit('register_host', {
+            **registration, 'registration_token': 'test-secret',
+        }, callback=True)
         self.assertEqual(ack['status'], 'registered')
 
     def test_connection_attempts_are_rate_limited(self):

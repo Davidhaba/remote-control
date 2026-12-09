@@ -32,6 +32,33 @@ window.addEventListener('load', async () => {
         assert(JSON.parse(captured.options.body).browser_token === window.__socketArgs[1].auth.browser_token,
             'HTTP API owner token did not match the Socket.IO token');
     });
+    await test('12-digit PC IDs resolve to temporary host connection details', async () => {
+        const originalFetch = window.fetch;
+        let requestedUrl = '';
+        window.fetch = async url => {
+            requestedUrl = String(url);
+            return {
+                ok: true,
+                json: async () => ({
+                    relay_code: '012345678901',
+                    host_id: 'test-host',
+                    host_name: 'Test PC',
+                    server_public_key: 'A'.repeat(43),
+                }),
+            };
+        };
+        try {
+            const invitation = await resolveInvitationInput(' 012345678901 ');
+            assert(new URL(requestedUrl).pathname === '/api/relay/lookup/012345678901',
+                'PC ID lookup did not preserve leading zeroes');
+            assert(invitation.hostId === 'test-host' && invitation.invitationId === '012345678901',
+                'PC ID lookup did not create an OPAQUE host target');
+            assert(invitation.code === '012345678901' && !invitation.token,
+                'Temporary PC ID was confused with a persistent invitation');
+        } finally {
+            window.fetch = originalFetch;
+        }
+    });
     await test('account login and registration normalize email addresses', async () => {
         const originalFetch = window.fetch;
         const originalDeriveAccountKeys = deriveAccountKeys;

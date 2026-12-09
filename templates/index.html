@@ -53,9 +53,9 @@
                     <div class="card-pill">PRIVATE</div>
                 </div>
                 <form id="invitationForm" onsubmit="submitInvitation(event)">
-                    <label for="invitationInput">Invitation link or code</label>
+                    <label for="invitationInput">Invitation link/code or 12-digit PC ID</label>
                     <textarea id="invitationInput" rows="4" autocomplete="off" autocapitalize="off"
-                        spellcheck="false" placeholder="Paste an invitation link or code" required></textarea>
+                        spellcheck="false" placeholder="Paste an invitation or enter a 12-digit PC ID" required></textarea>
                         <label for="hostPassword">Host connection password</label>
                         <input id="hostPassword" type="password" autocomplete="off" minlength="12" maxlength="128"
                             required placeholder="Enter the password shared by the host owner">
@@ -67,7 +67,7 @@
                     </div>
                 </form>
                 <div id="savedInvitations" class="saved-invitations" aria-label="Saved PCs"></div>
-                <p class="info-text subdued">The password is verified by the host using OPAQUE and is not sent to the relay as plain text. The owner may still need to approve the connection.</p>
+                <p class="info-text subdued">A 12-digit PC ID only finds a host while it is connected to the relay. The host password is still required, and the owner may need to approve the connection. Passwords are verified with OPAQUE and are not sent to the relay as plain text.</p>
             </section>
         </main>
     </div>

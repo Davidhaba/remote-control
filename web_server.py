@@ -228,14 +228,17 @@ socketio = SocketIO(
 
 registered_hosts = {}
 host_socket_ids = {}
+relay_code_hosts = {}
 browser_sessions = {}
 socket_owners = {}
 active_socket_ids = set()
 connection_attempts = {}
+relay_lookup_attempts = {}
 account_attempts = {}
 state_lock = threading.RLock()
 HOST_RESPONSE_TIMEOUT = 40
 CONNECT_ATTEMPTS_PER_MINUTE = 12
+RELAY_LOOKUPS_PER_MINUTE = 30
 
 
 def _rtc_config():
@@ -260,6 +263,13 @@ def _rtc_config():
 
 def _text(value, limit=256):
     return isinstance(value, str) and bool(value.strip()) and len(value) <= limit
+
+
+def _new_relay_code():
+    while True:
+        code = f'{secrets.randbelow(10**12):012d}'
+        if code not in relay_code_hosts:
+            return code
 
 
 def _envelope(current):
@@ -689,6 +699,36 @@ def opaque_login_start():
         )
 
 
+@app.get('/api/relay/lookup/<relay_code>')
+def relay_lookup(relay_code):
+    if len(relay_code) != 12 or not all('0' <= character <= '9' for character in relay_code):
+        return jsonify(error='Enter a 12-digit PC ID.'), 400
+    now = time.monotonic()
+    remote_address = request.remote_addr or 'unknown'
+    with state_lock:
+        for key, bucket in list(relay_lookup_attempts.items()):
+            if now - bucket[0] >= 60:
+                relay_lookup_attempts.pop(key, None)
+        bucket = relay_lookup_attempts.get(remote_address)
+        if bucket is None and len(relay_lookup_attempts) < 4096:
+            bucket = relay_lookup_attempts[remote_address] = [now, 0]
+        if bucket is None or bucket[1] >= RELAY_LOOKUPS_PER_MINUTE:
+            return jsonify(error='Too many PC ID lookups. Wait one minute.'), 429, {'Retry-After': '60'}
+        bucket[1] += 1
+        host_id = relay_code_hosts.get(relay_code)
+        host = registered_hosts.get(host_id) if host_id else None
+        if (not host or host['sid'] not in active_socket_ids
+                or host.get('relay_code') != relay_code
+                or not host.get('server_public_key')):
+            return jsonify(error='PC is not online or its ID has expired.'), 404
+        return jsonify(
+            relay_code=relay_code,
+            host_id=host_id,
+            host_name=host['host_name'],
+            server_public_key=host['server_public_key'],
+        )
+
+
 @app.post('/api/opaque/finish')
 def opaque_login_finish():
     data = request.get_json(silent=True)
@@ -756,6 +796,15 @@ def handle_socket_connect(auth=None):
 def handle_register_host(data):
     if not isinstance(data, dict) or not _text(data.get('host_id'), 128):
         return {'error': 'host_id is required (maximum 128 characters)'}
+    host_name = data.get('host_name')
+    public_key = data.get('server_public_key')
+    has_host_metadata = host_name is not None or public_key is not None
+    valid_public_key = (
+        isinstance(public_key, str) and len(public_key) == 43
+        and all(character in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_' for character in public_key)
+    )
+    if has_host_metadata and (not _text(host_name, 128) or not valid_public_key):
+        return {'error': 'host_name and a valid server_public_key are required'}
     token = app.config['HOST_REGISTRATION_TOKEN']
     provided = data.get('registration_token', '')
     if token and (not isinstance(provided, str) or not hmac.compare_digest(provided.encode(), token.encode())):
@@ -770,9 +819,26 @@ def handle_register_host(data):
         existing = registered_hosts.get(host_id)
         if existing and existing['sid'] != request.sid:
             return {'error': 'host_id is already online'}
-        registered_hosts[host_id] = {'sid': request.sid}
+        if existing:
+            response = {'status': 'registered', 'host_id': host_id}
+            if existing.get('relay_code'):
+                response['relay_code'] = existing['relay_code']
+            return response
+        host = {'sid': request.sid}
+        if has_host_metadata:
+            relay_code = _new_relay_code()
+            host.update({
+                'relay_code': relay_code,
+                'host_name': host_name,
+                'server_public_key': public_key,
+            })
+            relay_code_hosts[relay_code] = host_id
+        registered_hosts[host_id] = host
         host_socket_ids[request.sid] = host_id
-    return {'status': 'registered', 'host_id': host_id}
+    response = {'status': 'registered', 'host_id': host_id}
+    if host.get('relay_code'):
+        response['relay_code'] = host['relay_code']
+    return response
 
 
 @socketio.on('session_ready')
@@ -903,7 +969,9 @@ def handle_socket_disconnect(reason=None):
         _finish_session(sid, 'browser_disconnected')
         host_id = host_socket_ids.pop(sid, None)
         if host_id is not None:
-            registered_hosts.pop(host_id, None)
+            host = registered_hosts.pop(host_id, None)
+            if host and host.get('relay_code'):
+                relay_code_hosts.pop(host['relay_code'], None)
             for browser_sid, current in list(browser_sessions.items()):
                 if current['host_sid'] == sid:
                     _finish_session(browser_sid, 'host_disconnected', current)

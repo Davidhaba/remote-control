@@ -81,6 +81,30 @@ function parseInvitation(value) {
     return { ...invitation, requireOwnerApproval: invitation.requireOwnerApproval !== false, token };
 }
 
+async function resolveInvitationInput(value) {
+    const input = String(value || '').trim();
+    if (!/^[0-9]{12}$/.test(input)) return parseInvitation(input);
+    const response = await apiFetch(`/api/relay/lookup/${input}`);
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Could not find an online PC with this ID.');
+    if (result.relay_code !== input
+        || typeof result.host_id !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(result.host_id)
+        || typeof result.server_public_key !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(result.server_public_key)) {
+        throw new Error('The relay returned invalid PC information.');
+    }
+    return {
+        version: 1,
+        relayOrigin,
+        relayCode: input,
+        hostId: result.host_id,
+        hostName: typeof result.host_name === 'string' ? result.host_name : result.host_id,
+        invitationId: input,
+        code: input,
+        serverPublicKey: result.server_public_key,
+        requireOwnerApproval: true,
+    };
+}
+
 function bytesToBase64Url(bytes) {
     let value = '';
     for (const byte of bytes) value += String.fromCharCode(byte);
@@ -889,7 +913,9 @@ async function submitInvitation(event) {
     const passwordInput = document.getElementById('hostPassword');
     const info = document.getElementById('invitationInfo');
     try {
-        const invitation = parseInvitation(input.value);
+        const enteredValue = input.value.trim();
+        if (/^[0-9]{12}$/.test(enteredValue) && info) info.textContent = 'Finding this PC on the relay...';
+        const invitation = await resolveInvitationInput(enteredValue);
         const password = passwordInput?.value || '';
         if (password.length < 12 || password.length > 128 || /[\u0000-\u001f\u007f]/.test(password)) {
             throw new Error('Enter the host password (12–128 characters).');
@@ -934,7 +960,9 @@ function createOpaqueCredential(invitationCode, password) {
 }
 
 async function connectUsingInvitation(invitation, password) {
-    if (!invitation || typeof invitation.token !== 'string') throw new Error('Invalid invitation.');
+    if (!invitation || (typeof invitation.token !== 'string' && !/^[0-9]{12}$/.test(invitation.relayCode || ''))) {
+        throw new Error('Invalid invitation or PC ID.');
+    }
     if (typeof password !== 'string' || password.length < 12 || password.length > 128
         || /[\u0000-\u001f\u007f]/.test(password)) {
         throw new Error('Enter the host password (12–128 characters).');
