@@ -1,6 +1,6 @@
-"""Build signed Windows x64 and x86 hosts in one portable ZIP.
+"""Build Windows x64 and x86 hosts in one portable ZIP.
 
-Usage: python build_host.py [--ffmpeg PATH] [--ffmpeg-x86 PATH] [--no-restore]
+Usage: python build_host.py [--ffmpeg PATH] [--ffmpeg-x86 PATH] [--unsigned] [--no-restore]
 Requires .NET 10 SDK and x64 FFmpeg. Missing x86 FFmpeg is downloaded automatically.
 """
 import argparse
@@ -181,6 +181,10 @@ def main():
     parser.add_argument('--ffmpeg-x86', default=default_ffmpeg_x86(),
                         help='32-bit FFmpeg override; otherwise discover locally or download the pinned build')
     parser.add_argument('--x64-only', action='store_true', help='Build only the 64-bit host instead of both architectures')
+    parser.add_argument('--unsigned', action='store_true',
+                        help='Build a local package without Authenticode signatures or changing the release certificate')
+    parser.add_argument('--versioned-output', action='store_true',
+                        help='Write versioned package names and preserve the stable release paths')
     parser.add_argument('--no-restore', action='store_true')
     parser.add_argument('--prepare-dependencies', action='store_true',
                         help='Prepare FFmpeg dependencies without building or changing the release counter')
@@ -232,8 +236,9 @@ def main():
         sign_command = ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                         '-File', str(ROOT / 'tools/sign_release.ps1'),
                         '-CertificatePath', str(release / certificate.name), '-ExportPath', str(certificate)]
-        # Resolve the old certificate/key before the expensive publish operation.
-        subprocess.run(sign_command, cwd=ROOT, check=True)
+        if not args.unsigned:
+            # Resolve the old certificate/key before the expensive publish operation.
+            subprocess.run(sign_command, cwd=ROOT, check=True)
         output = temporary / 'RemoteControlHost'
         built_executables = []
         for architecture, (ffmpeg, ffmpeg_version) in encoders.items():
@@ -254,8 +259,9 @@ def main():
             executable = destination / filename
             (destination / 'RemoteControlHost.exe').rename(executable)
             require_architecture(executable, architecture)
-            subprocess.run(sign_command + ['-ExecutablePath', str(executable), '-ExpectedVersion', version,
-                                          '-ExpectedFilename', filename], cwd=ROOT, check=True)
+            if not args.unsigned:
+                subprocess.run(sign_command + ['-ExecutablePath', str(executable), '-ExpectedVersion', version,
+                                              '-ExpectedFilename', filename], cwd=ROOT, check=True)
             opaque_target = OPAQUE_TARGETS[architecture]
             subprocess.run([cargo, 'build', '--locked', '--release', '--manifest-path', str(OPAQUE_PROJECT),
                             '--target', opaque_target], cwd=ROOT, env=env, check=True)
@@ -263,7 +269,8 @@ def main():
             require_architecture(opaque_binary, architecture)
             opaque_output = destination / OPAQUE_EXECUTABLE
             shutil.copy2(opaque_binary, opaque_output)
-            subprocess.run(sign_command + ['-ExecutablePath', str(opaque_output)], cwd=ROOT, check=True)
+            if not args.unsigned:
+                subprocess.run(sign_command + ['-ExecutablePath', str(opaque_output)], cwd=ROOT, check=True)
             shutil.copy2(ffmpeg, destination / 'ffmpeg.exe')
             # Shared FFmpeg distributions need their architecture-specific DLLs too.
             # Static distributions have none; never copy FFmpeg tools such as ffplay.
@@ -281,6 +288,14 @@ def main():
         startup = '64-bit Windows: run RemoteControlHost_win64.exe.\n'
         if 'x86' in encoders:
             startup += '32-bit Windows: open x86 and run RemoteControlHost_win32.exe.\n'
+        signature_notice = (
+            'This local build is not Authenticode-signed. The separately distributed signing certificate does not apply to these files.\n'
+            if args.unsigned else
+            'The host is signed with the Remote Control Server self-signed certificate.\n'
+            'Download RemoteControlCertificate.crt separately from the relay website.\n')
+        certificate_trust_note = (
+            '' if args.unsigned else
+            'Trusting the certificate is optional and does not guarantee SmartScreen/antivirus approval.\n')
         (output / 'README.txt').write_text(
             f'Remote Control Host {version} (build {build_number})\n\n'
             'Extract the whole ZIP before starting the host.\n' + startup +
@@ -292,19 +307,19 @@ def main():
             'The browser verifies the invitation and host password through OPAQUE; the relay does not receive the password in plain text.\n'
             'Create invitations in the host window. Each invitation asks for owner approval by default; Always allow can be selected per invitation.\n'
             'New invitations are valid for 24 hours; one-time invitations allow a 5-minute reconnect window.\n'
+            'A temporary 12-digit PC ID is shown while connected to the relay. It expires on disconnect and does not replace the password or owner approval.\n'
             'Closing the host window hides it; select Open window in the tray menu to show it again.\n'
             'Arguments: pass --help to either host executable.\n\n'
             'The host does not open a console. The dashboard and Windows tray menu manage invitations, logs, and exit.\n'
             '--debug enables detailed file logging; the default output is minimal.\n'
             '--no-window hides the dashboard at startup but keeps the tray icon; select Open window to show it.\n'
             '--no-tray disables the host window and tray icon. Stop a headless host using Task Manager.\n'
-            'Logs: %LOCALAPPDATA%\\Temp\\RemoteControlHost\\logs\n\n'
-            'The host is signed with the Remote Control Server self-signed certificate.\n'
-            'Download RemoteControlCertificate.crt separately from the relay website.\n'
+            'Logs: %LOCALAPPDATA%\\Temp\\RemoteControlHost\\logs\n\n' +
+            signature_notice +
             'The OPAQUE host identity is protected with Windows DPAPI in %LOCALAPPDATA%\\RemoteControlHost.\n'
             'OPAQUE invitations authenticate access without sending their secret to the relay.\n'
-            'Use a separately hosted trusted browser client if the relay must not control browser code.\n'
-            'Trusting the certificate is optional and does not guarantee SmartScreen/antivirus approval.\n'
+            'Use a separately hosted trusted browser client if the relay must not control browser code.\n' +
+            certificate_trust_note +
             'See LICENSE and licenses/ for third-party notices.\n', encoding='utf-8')
         staged_zip = temporary / 'RemoteControlHost.zip'
         with zipfile.ZipFile(staged_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
@@ -313,12 +328,22 @@ def main():
                     add_file_to_zip(archive, path, Path('RemoteControlHost') / path.relative_to(output))
         staged_counter = temporary / 'build_number.txt'
         staged_counter.write_text(str(build_number), encoding='utf-8')
-        install_release(release, [(output, 'RemoteControlHost'), (staged_zip, staged_zip.name),
-                                 (certificate, certificate.name), (staged_counter, counter.name)], temporary)
+        package_name = f'RemoteControlHost-{version}' if args.versioned_output else 'RemoteControlHost'
+        if args.versioned_output and args.unsigned:
+            package_name += '-unsigned'
+        archive_name = package_name + '.zip' if args.versioned_output else staged_zip.name
+        release_items = [(output, package_name), (staged_zip, archive_name)]
+        if not args.unsigned:
+            release_items.append((certificate, certificate.name))
+        release_items.append((staged_counter, counter.name))
+        install_release(release, release_items, temporary)
         for executable in built_executables:
-            print(f'Built: {release / "RemoteControlHost" / executable}')
-        print(f'Archive: {release / "RemoteControlHost.zip"}')
-        print(f'Certificate: {release / certificate.name}')
+            print(f'Built: {release / package_name / executable}')
+        print(f'Archive: {release / archive_name}')
+        if args.unsigned:
+            print('Unsigned local build: Authenticode signatures and release certificate were left unchanged.')
+        else:
+            print(f'Certificate: {release / certificate.name}')
         print(f'Build counter: {build_number}')
 
 if __name__ == '__main__':

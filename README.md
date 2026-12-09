@@ -110,6 +110,8 @@ Build on 64-bit Windows with the .NET 10 SDK, Rust 1.85 or later with the Window
 python build_host.py
 # Or specify both FFmpeg executables explicitly:
 python build_host.py --ffmpeg C:\Tools\ffmpeg-x64\bin\ffmpeg.exe --ffmpeg-x86 C:\Tools\ffmpeg-x86\bin\ffmpeg.exe
+# For a local package when the signing private key is unavailable:
+python build_host.py --unsigned
 ```
 
 The build produces:
@@ -142,13 +144,15 @@ The host executable is published as a compressed single file with ReadyToRun ena
 
 A 64-bit FFmpeg cannot substitute for a 32-bit build. An invalid explicit path, architecture mismatch, or failed download stops packaging before the release counter is changed. Use `--x64-only` when only a 64-bit archive is needed. Downloaded binaries are build dependencies and are not committed to the repository. Their license and download provenance are included in the release's FFmpeg notices. Updating the pinned dependency requires updating both its URL and SHA-256 in `tools/fetch_ffmpeg.py`.
 
-Each successful combined build increments `release/build_number.txt` once. Both executables use the same FileVersion and ProductVersion, including the build number as the fourth component. OriginalFilename matches each EXE name. For example, build `17` has version `2.0.1.17` in both files. Both hosts must publish and sign successfully before the archive and counter are replaced. Concurrent release builds are blocked.
+Each successful combined build increments `release/build_number.txt` once. Both executables use the same FileVersion and ProductVersion, including the build number as the fourth component. OriginalFilename matches each EXE name. For example, build `17` has version `2.0.1.17` in both files. Both hosts must publish successfully (and, unless `--unsigned` is used, sign successfully) before the archive and counter are replaced. Concurrent release builds are blocked.
+
+`--unsigned` creates a local ZIP without Authenticode signatures and leaves the existing signing certificate unchanged. Use it only when a local build is needed but the signing private key is unavailable; Windows may show additional warnings, and the ZIP is not suitable as a signed public release.
 
 `--no-restore` is available when dependencies have already been restored. Omit it after deleting `obj`, `bin`, or package caches. Generated build directories do not belong in source control; preserve `release/build_number.txt` to continue a release sequence.
 
 ### Release signing
 
-`build_host.py` generates version resources through `tools/windows_version.py` and signs each executable with SHA256 Authenticode through `tools/sign_release.ps1` before packaging it. Both architectures use the same signing certificate.
+By default, `build_host.py` generates version resources through `tools/windows_version.py` and signs each executable with SHA256 Authenticode through `tools/sign_release.ps1` before packaging it. Both architectures use the same signing certificate. `--unsigned` skips signing for local-only builds and does not replace the public certificate.
 
 If `release/RemoteControlCertificate.crt` exists, its matching private key must be available in `Cert:\CurrentUser\My`. Without an existing CRT, the build reuses a valid `CN=Remote Control Server` code-signing certificate or creates a self-signed certificate. A missing key, expired certificate, or signing error stops the build.
 
