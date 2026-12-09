@@ -9,6 +9,7 @@
         rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/4.7.0/css/font-awesome.min.css">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script src="{{ url_for('static', filename='client-config.js') }}"></script>
     <script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
     <script>
         try { window.RC_VERBOSE = new URLSearchParams(location.search).get('rc_verbose') === '1'; } catch (e) { window.RC_VERBOSE = false; }
@@ -20,96 +21,50 @@
     <header class="connect-header">
         <div class="app-title"><span class="brand-mark"><i class="fa fa-crosshairs"></i></span><span
                 class="app-title-text">Remote Control</span></div>
-        <button type="button" class="btn btn-ghost setup-btn" onclick="showSetupModal()">
-            <i class="fa fa-book"></i><span>How to start</span>
-        </button>
+        <div class="header-actions">
+            <button type="button" class="btn btn-ghost setup-btn" id="accountButton" onclick="showAccountModal()">
+                <i class="fa fa-user-circle"></i><span id="accountButtonText">Account</span>
+            </button>
+            <button type="button" class="btn btn-ghost setup-btn" onclick="showSetupModal()">
+                <i class="fa fa-book"></i><span>How to start</span>
+            </button>
+        </div>
     </header>
     <div id="view-connect">
 
         <main class="connect-workspace">
             <aside class="connect-aside">
-                <div class="aside-kicker">REMOTE WORKSPACE</div>
+                <div class="aside-kicker">PRIVATE REMOTE ACCESS</div>
                 <h1>
-                    <span>Connect to</span>
-                    <em>your devices.</em>
+                    <span>Connect with</span>
+                    <em>an invitation.</em>
                 </h1>
-                <p>Choose a computer to start a secure session from any browser.</p>
-                <div class="aside-footer"><span class="footer-line"></span><span>Private session</span></div>
+                <p>Computers are no longer listed publicly. Ask the computer's owner for an invitation link or code.</p>
+                <div class="aside-footer"><span class="footer-line"></span><span>Owner-controlled access</span></div>
             </aside>
 
             <section class="card sidebar connect-card">
-                <div class="tabs" role="tablist" aria-label="Computer list">
-                    <span class="tab-indicator" aria-hidden="true"></span>
-                    <button type="button" role="tab" id="desktop-tab" class="tab-btn active" data-tab="desktop"
-                        aria-controls="tab-desktop" aria-selected="true" onclick="switchTab('desktop', event)"><i
-                            class="fa fa-laptop"></i> Desktop</button>
-                    <button type="button" role="tab" id="recent-tab" class="tab-btn" data-tab="recent"
-                        aria-controls="tab-recent" aria-selected="false" onclick="switchTab('recent', event)"><i
-                            class="fa fa-clock-o"></i> Recent</button>
-                </div>
-
-                <div class="tab-stage">
-                    <div id="tab-desktop" class="tab-content active" role="tabpanel" aria-labelledby="desktop-tab"
-                        aria-hidden="false">
-                        <div class="card-header">
-                            <div>
-                                <div class="section-kicker">DESKTOP HOSTS</div>
-                                <div class="card-title">Available hosts</div>
-                                <div class="card-subtitle">Select a host to open a remote session.</div>
-                            </div>
-                            <div class="card-pill">LAN</div>
-                        </div>
-
-                        <div class="controls">
-                            <button class="btn btn-primary" onclick="discoverHosts()"><i class="fa fa-refresh"></i>
-                                Scan for hosts</button>
-                        </div>
-
-                        <div class="search">
-                            <i class="fa fa-search search-icon"></i>
-                            <input id="hostSearch" placeholder="Search hosts" oninput="filterHosts()">
-                            <button class="btn btn-ghost clear-search" aria-label="Clear search"
-                                onclick="document.getElementById('hostSearch').value='';filterHosts();">&times;</button>
-                        </div>
-
-                        <div class="host-list-wrap">
-                            <div id="hostList" class="host-list"></div>
-                            <div id="hostListMessage" class="list-message-overlay" aria-live="polite"></div>
-                        </div>
-                        <p class="info-text subdued">Only machines currently visible to the relay are shown.</p>
+                <div class="card-header">
+                    <div>
+                        <div class="section-kicker">PRIVATE INVITATION</div>
+                        <div class="card-title">Connect to a computer</div>
+                        <div class="card-subtitle">Paste the invitation link or the complete invitation code.</div>
                     </div>
-
-                    <div id="tab-recent" class="tab-content" role="tabpanel" aria-labelledby="recent-tab"
-                        aria-hidden="true">
-                        <div class="card-header">
-                            <div>
-                                <div class="section-kicker">RECENT CONNECTIONS</div>
-                                <div class="card-title">Your computers</div>
-                                <div class="card-subtitle">Reconnect to a computer you used recently.</div>
-                            </div>
-                            <div class="card-pill">HISTORY</div>
-                        </div>
-
-                        <div class="controls">
-                            <button class="btn btn-primary" onclick="renderRecentHosts()"><i
-                                    class="fa fa-refresh"></i> Refresh history</button>
-                        </div>
-
-                        <div class="search">
-                            <i class="fa fa-search search-icon"></i>
-                            <input id="recentSearch" placeholder="Search computers" oninput="filterRecentHosts()">
-                            <button class="btn btn-ghost clear-search" aria-label="Clear search"
-                                onclick="document.getElementById('recentSearch').value='';filterRecentHosts();">&times;</button>
-                        </div>
-
-                        <div class="host-list-wrap">
-                            <div id="recentList" class="host-list"></div>
-                            <div id="recentListMessage" class="list-message-overlay" aria-live="polite"></div>
-                        </div>
-                        <p class="info-text subdued">Computers remain here after they go offline.</p>
-                    </div>
+                    <div class="card-pill">PRIVATE</div>
                 </div>
-
+                <form id="invitationForm" onsubmit="submitInvitation(event)">
+                    <label for="invitationInput">Invitation link or code</label>
+                    <textarea id="invitationInput" rows="4" autocomplete="off" autocapitalize="off"
+                        spellcheck="false" placeholder="Paste an invitation link or code" required></textarea>
+                    <div id="invitationInfo" class="info-text subdued" aria-live="polite"></div>
+                    <div class="controls">
+                        <button class="btn btn-primary" id="invitationConnectButton" type="submit">
+                            <i class="fa fa-lock"></i> Connect
+                        </button>
+                    </div>
+                </form>
+                <div id="savedInvitations" class="saved-invitations" aria-label="Saved invitations"></div>
+                <p class="info-text subdued">Only use an invitation you trust. New invitations expire after 24 hours; the owner can revoke them at any time. The owner may need to approve each connection.</p>
             </section>
         </main>
     </div>
@@ -294,22 +249,38 @@
         </div>
     </div>
 
-    <div id="passwordModal" class="modal-backdrop" onclick="cancelPasswordModal(event)">
-        <div class="modal-content" onclick="event.stopPropagation();">
-            <h2>Enter host password</h2>
-            <div id="modalHostInfo" class="host-info"></div>
-            <form id="passwordForm" onsubmit="submitPasswordModal(event)">
-                <label for="passwordInput">Password</label>
-                <input id="passwordInput" type="password" autocomplete="current-password" placeholder="Host password"
-                    required>
-                <div id="passwordError" class="password-error" role="alert" aria-live="polite"></div>
-                <div class="modal-actions">
-                    <button type="button" id="passwordCancelButton" class="btn btn-ghost"
-                        onclick="cancelPasswordModal()">Cancel</button>
-                    <button type="submit" id="passwordConnectButton" class="btn btn-primary">Connect</button>
+    <div id="accountModal" class="modal-backdrop" onclick="hideAccountModal(event)">
+        <article class="modal-content account-modal" role="dialog" aria-modal="true"
+            aria-labelledby="accountModalTitle" onclick="event.stopPropagation()">
+            <button type="button" class="modal-close" onclick="hideAccountModal()" aria-label="Close">
+                <i class="fa fa-times"></i>
+            </button>
+            <div class="section-kicker">CLOUD ACCOUNT</div>
+            <h2 id="accountModalTitle">Save PCs securely</h2>
+            <div id="accountLoggedOut">
+                <p class="modal-copy">Sign in or create an account to sync encrypted invitations between browsers on this relay.</p>
+                <label for="accountEmail">Email</label>
+                <input id="accountEmail" type="email" autocomplete="email" maxlength="254">
+                <label for="accountPassword">Password</label>
+                <input id="accountPassword" type="password" autocomplete="current-password" minlength="12" maxlength="128">
+                <div class="account-actions">
+                    <button type="button" class="btn btn-primary" onclick="accountLogin()">Sign in</button>
+                    <button type="button" class="btn btn-ghost" onclick="accountRegister()">Create account</button>
                 </div>
-            </form>
-        </div>
+            </div>
+            <div id="accountLoggedIn" hidden>
+                <p class="modal-copy">Signed in as <strong id="accountEmailDisplay"></strong></p>
+                <div id="cloudInvitationList" class="saved-invitations"></div>
+                <div class="account-actions">
+                    <button type="button" class="btn btn-ghost" onclick="accountRevokeSessions()">Sign out other devices</button>
+                    <button type="button" class="btn btn-ghost" onclick="accountLogout()">Sign out</button>
+                </div>
+                <label for="accountDeletePassword">Delete account password</label>
+                <input id="accountDeletePassword" type="password" autocomplete="current-password" minlength="12" maxlength="128">
+                <button type="button" class="btn btn-ghost account-danger" onclick="accountDelete()">Delete account</button>
+            </div>
+            <div id="accountStatus" class="info-text subdued" aria-live="polite"></div>
+        </article>
     </div>
 
     <div id="setupModal" class="modal-backdrop" onclick="hideSetupModal(event)">
@@ -344,13 +315,13 @@
                 <div class="setup-step">
                     <span class="setup-step-number">03</span>
                     <div><strong>Connect the host</strong>
-                        <p>Follow the host's prompts to set the relay address and a password. If Windows Firewall asks, allow network access.</p>
+                        <p>Start the host and use its tray menu to create an invitation. Keep the host running and allow network access if Windows Firewall asks.</p>
                     </div>
                 </div>
                 <div class="setup-step">
                     <span class="setup-step-number">04</span>
                     <div><strong>Connect here</strong>
-                        <p>Scan for hosts, select your computer, and enter its password. You can also connect from a phone or tablet.</p>
+                        <p>Open the invitation link or paste its complete code here. The owner can require approval for every connection. You can also connect from a phone or tablet.</p>
                     </div>
                 </div>
             </div>
@@ -359,7 +330,7 @@
                 <p>The host uses a self-signed “Remote Control Server” certificate. Installing it is optional. To trust this publisher, open the CRT, check that its thumbprint matches the certificate in the EXE's Properties → Digital Signatures, then choose Install Certificate → Current User → Trusted Root Certification Authorities.</p>
                 <p>Only install a certificate from a publisher you trust. This adds trust for that publisher's signatures; SmartScreen or antivirus warnings may still appear.</p>
             </details>
-            <div class="setup-note"><i class="fa fa-info-circle"></i> Keep this page and the host running during the session.</div>
+            <div class="setup-note"><i class="fa fa-info-circle"></i> Ask the host owner for an invitation link or code. Hosts are not listed publicly.</div>
             <div class="modal-actions setup-actions">
                 <button type="button" class="btn btn-ghost" onclick="hideSetupModal()">Close</button>
             </div>

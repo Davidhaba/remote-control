@@ -1,18 +1,498 @@
 document.addEventListener('gesturestart', event => event.preventDefault(), { passive: false });
 document.addEventListener('gesturechange', event => event.preventDefault(), { passive: false });
 document.addEventListener('gestureend', event => event.preventDefault(), { passive: false });
-const socket = io();
+function resolveRelayOrigin() {
+    const url = new URL(window.RC_RELAY_ORIGIN || location.origin, location.href);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password
+        || url.pathname !== '/' || url.search || url.hash
+        || (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
+        throw new Error('The relay must be configured with a secure HTTP(S) origin.');
+    }
+    return url.origin;
+}
+
+function createBrowserToken() {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    return Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+}
+
+const relayOrigin = resolveRelayOrigin();
+const browserToken = createBrowserToken();
+const socket = io(relayOrigin, { auth: { browser_token: browserToken }, withCredentials: false });
+const opaqueClientModule = import('/static/vendor/opaque-1.1.0.js');
+const OPAQUE_KEY_STRETCHING = { 'argon2id-custom': { iterations: 3, memory: 65536, parallelism: 4 } };
+
+function apiFetch(path, options = {}) {
+    const url = new URL(path, relayOrigin);
+    const method = (options.method || 'GET').toUpperCase();
+    let body = options.body;
+    if (method === 'POST' && typeof body === 'string') {
+        const payload = JSON.parse(body);
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            throw new TypeError('Relay API requests must use a JSON object.');
+        }
+        payload.browser_token = browserToken;
+        body = JSON.stringify(payload);
+    }
+    return fetch(url.href, { ...options, body, credentials: 'omit' });
+}
+
+function decodeBase64Url(value) {
+    const encoded = value.replace(/-/g, '+').replace(/_/g, '/');
+    const binary = atob(encoded + '='.repeat((4 - encoded.length % 4) % 4));
+    return Uint8Array.from(binary, character => character.charCodeAt(0));
+}
+
+function parseInvitation(value) {
+    let token = String(value || '').trim();
+    if (/^https?:\/\//i.test(token)) {
+        const url = new URL(token);
+        token = new URLSearchParams(url.hash.slice(1)).get('invite') || '';
+    } else if (token.startsWith('#')) {
+        token = new URLSearchParams(token.slice(1)).get('invite') || '';
+    }
+    if (!/^[A-Za-z0-9_-]{1,4096}$/.test(token)) {
+        throw new Error('Enter a complete invitation link or code.');
+    }
+    let invitation;
+    try {
+        invitation = JSON.parse(new TextDecoder().decode(decodeBase64Url(token)));
+    } catch {
+        throw new Error('This invitation link or code is not valid.');
+    }
+    if (!invitation || invitation.version !== 1
+        || typeof invitation.relayOrigin !== 'string'
+        || typeof invitation.hostId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(invitation.hostId)
+        || typeof invitation.invitationId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(invitation.invitationId)
+        || typeof invitation.code !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(invitation.code)
+        || typeof invitation.serverPublicKey !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(invitation.serverPublicKey)) {
+        throw new Error('This invitation is incomplete or malformed.');
+    }
+    let invitationRelay;
+    try {
+        invitationRelay = new URL(invitation.relayOrigin);
+    } catch {
+        throw new Error('The invitation contains an invalid relay address.');
+    }
+    if (invitationRelay.origin !== relayOrigin || invitationRelay.pathname !== '/'
+        || invitationRelay.search || invitationRelay.hash || invitationRelay.username || invitationRelay.password) {
+        throw new Error('This invitation belongs to a different relay than this client.');
+    }
+    return { ...invitation, token };
+}
+
+function bytesToBase64Url(bytes) {
+    let value = '';
+    for (const byte of bytes) value += String.fromCharCode(byte);
+    return btoa(value).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(value) {
+    const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4);
+    const binary = atob(padded);
+    return Uint8Array.from(binary, character => character.charCodeAt(0));
+}
+
+async function deriveAccountKeys(password, kdfSalt) {
+    if (typeof password !== 'string' || password.length < 12) {
+        throw new Error('Use an account password of at least 12 characters.');
+    }
+    const salt = typeof kdfSalt === 'string' ? base64UrlToBytes(kdfSalt) : crypto.getRandomValues(new Uint8Array(16));
+    const keyMaterial = await crypto.subtle.importKey(
+        'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+    const derived = new Uint8Array(await crypto.subtle.deriveBits({
+        name: 'PBKDF2', salt, iterations: 310000, hash: 'SHA-256',
+    }, keyMaterial, 512));
+    const verifier = Array.from(derived.slice(32), byte => byte.toString(16).padStart(2, '0')).join('');
+    const aesKey = await crypto.subtle.importKey('raw', derived.slice(0, 32), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    return { aesKey, verifier, kdfSalt: bytesToBase64Url(salt) };
+}
+
+async function encryptInvitationToken(token) {
+    if (!accountMasterKey) throw new Error('Sign in again to decrypt cloud invitations.');
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: nonce }, accountMasterKey, new TextEncoder().encode(token));
+    return { ciphertext: bytesToBase64Url(new Uint8Array(ciphertext)), nonce: bytesToBase64Url(nonce) };
+}
+
+async function decryptInvitationToken(ciphertext, nonce) {
+    if (!accountMasterKey) throw new Error('Sign in again to decrypt cloud invitations.');
+    const plaintext = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: base64UrlToBytes(nonce) },
+        accountMasterKey, base64UrlToBytes(ciphertext));
+    return new TextDecoder().decode(plaintext);
+}
+
+function accountHeaders() {
+    return accountToken ? { Authorization: `Bearer ${accountToken}` } : {};
+}
+
+async function accountRegister() {
+    const email = document.getElementById('accountEmail')?.value.trim().toLower();
+    const password = document.getElementById('accountPassword')?.value || '';
+    const status = document.getElementById('accountStatus');
+    try {
+        const keys = await deriveAccountKeys(password);
+        const response = await apiFetch('/api/account/register', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                email, kdf_salt: keys.kdfSalt, password_verifier: keys.verifier,
+            }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not create the account.');
+        accountToken = result.account_token;
+        accountMasterKey = keys.aesKey;
+        localStorage.setItem(ACCOUNT_TOKEN_KEY, accountToken);
+        await accountRefresh();
+        if (status) status.textContent = 'Account created.';
+    } catch (error) {
+        if (status) status.textContent = error.message || 'Could not create the account.';
+    }
+}
+
+async function accountLogin() {
+    const email = document.getElementById('accountEmail')?.value.trim().toLower();
+    const password = document.getElementById('accountPassword')?.value || '';
+    const status = document.getElementById('accountStatus');
+    try {
+        const saltResponse = await apiFetch(`/api/account/kdf-salt?email=${encodeURIComponent(email)}`);
+        const saltResult = await saltResponse.json();
+        if (!saltResponse.ok) throw new Error(saltResult.error || 'Account not found.');
+        const keys = await deriveAccountKeys(password, saltResult.kdf_salt);
+        const response = await apiFetch('/api/account/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password_verifier: keys.verifier }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not sign in.');
+        accountToken = result.account_token;
+        accountMasterKey = keys.aesKey;
+        localStorage.setItem(ACCOUNT_TOKEN_KEY, accountToken);
+        await accountRefresh();
+        if (status) status.textContent = 'Signed in.';
+    } catch (error) {
+        if (status) status.textContent = error.message || 'Could not sign in.';
+    }
+}
+
+async function accountLogout() {
+    try {
+        await apiFetch('/api/account/logout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...accountHeaders() },
+            body: '{}',
+        });
+    } catch {
+    }
+    accountToken = '';
+    accountMasterKey = null;
+    localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+    await accountRefresh();
+}
+
+async function accountRevokeSessions() {
+    const status = document.getElementById('accountStatus');
+    try {
+        const response = await apiFetch('/api/account/sessions/revoke', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...accountHeaders() },
+            body: '{}',
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not revoke sessions.');
+        if (status) status.textContent = 'Other account sessions revoked.';
+    } catch (error) {
+        if (status) status.textContent = error.message || 'Could not revoke sessions.';
+    }
+}
+
+async function accountDelete() {
+    const password = document.getElementById('accountDeletePassword')?.value || '';
+    const status = document.getElementById('accountStatus');
+    if (!window.confirm('Delete this account and all saved cloud PCs? This cannot be undone.')) return;
+    try {
+        const meResponse = await apiFetch('/api/account/me', { headers: accountHeaders() });
+        const me = await meResponse.json();
+        if (!meResponse.ok) throw new Error(me.error || 'Could not verify the account.');
+        const accountSalt = me.account.kdf_salt;
+        const keys = await deriveAccountKeys(password, accountSalt);
+        const response = await apiFetch('/api/account', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json', ...accountHeaders() },
+            body: JSON.stringify({ password_verifier: keys.verifier }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not delete the account.');
+        accountToken = '';
+        accountMasterKey = null;
+        localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+        await accountRefresh();
+        if (status) status.textContent = 'Account deleted.';
+    } catch (error) {
+        if (status) status.textContent = error.message || 'Could not delete the account.';
+    }
+}
+
+async function accountRefresh() {
+    const loggedOut = document.getElementById('accountLoggedOut');
+    const loggedIn = document.getElementById('accountLoggedIn');
+    const buttonText = document.getElementById('accountButtonText');
+    const emailDisplay = document.getElementById('accountEmailDisplay');
+    if (!accountToken) accountToken = localStorage.getItem(ACCOUNT_TOKEN_KEY) || '';
+    if (!accountToken) {
+        if (loggedOut) loggedOut.hidden = false;
+        if (loggedIn) loggedIn.hidden = true;
+        if (buttonText) buttonText.textContent = 'Account';
+        return;
+    }
+    try {
+        const response = await apiFetch('/api/account/me', {
+            headers: accountHeaders(),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Account session expired.');
+        if (loggedOut) loggedOut.hidden = true;
+        if (loggedIn) loggedIn.hidden = false;
+        if (buttonText) buttonText.textContent = 'Cloud account';
+        if (emailDisplay) emailDisplay.textContent = result.account.email;
+        if (accountMasterKey) {
+            for (const invitation of loadSavedInvitations()) {
+                await saveCloudInvitation(invitation);
+            }
+        }
+        await renderCloudInvitations();
+    } catch {
+        accountToken = '';
+        localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+        if (loggedOut) loggedOut.hidden = false;
+        if (loggedIn) loggedIn.hidden = true;
+        if (buttonText) buttonText.textContent = 'Account';
+    }
+}
+
+async function saveCloudInvitation(invitation) {
+    if (!accountToken || !accountMasterKey || !invitation?.token) return;
+    try {
+        const encrypted = await encryptInvitationToken(invitation.token);
+        await apiFetch('/api/account/invitations', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', ...accountHeaders() },
+            body: JSON.stringify({
+                invitation_id: invitation.invitationId,
+                host_id: invitation.hostId,
+                host_name: invitation.hostName || invitation.hostId,
+                expires_at: invitation.expiresAtUtc || null,
+                ciphertext: encrypted.ciphertext,
+                nonce: encrypted.nonce,
+            }),
+        });
+    } catch (error) {
+        if (window.RC_VERBOSE) console.warn('Could not save invitation in account', error);
+    }
+}
+
+async function removeCloudInvitation(invitationId) {
+    if (!accountToken) return;
+    await apiFetch(`/api/account/invitations/${encodeURIComponent(invitationId)}`, {
+        method: 'DELETE',
+        headers: accountHeaders(),
+    }).catch(() => {});
+}
+
+async function renderCloudInvitations() {
+    const container = document.getElementById('cloudInvitationList');
+    if (!container) return;
+    container.replaceChildren();
+    if (!accountToken) return;
+    try {
+        const response = await apiFetch('/api/account/invitations', { headers: accountHeaders() });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not load saved PCs.');
+        for (const item of result.invitations || []) {
+            const row = document.createElement('div');
+            row.className = 'saved-invitation';
+            const main = document.createElement('button');
+            main.type = 'button';
+            main.className = 'saved-invitation-main btn btn-ghost';
+            const name = document.createElement('span');
+            name.className = 'saved-invitation-name';
+            name.textContent = item.host_name || item.host_id;
+            const detail = document.createElement('span');
+            detail.className = 'saved-invitation-detail';
+            detail.textContent = accountMasterKey
+                ? 'Encrypted invitation available'
+                : 'Sign in again to unlock this invitation';
+            main.append(name, detail);
+            main.disabled = !accountMasterKey;
+            main.addEventListener('click', async () => {
+                try {
+                    const token = await decryptInvitationToken(item.ciphertext, item.nonce);
+                    document.getElementById('accountModal')?.classList.remove('active');
+                    const input = document.getElementById('invitationInput');
+                    if (input) input.value = token;
+                    document.getElementById('invitationForm')?.requestSubmit();
+                } catch (error) {
+                    const status = document.getElementById('accountStatus');
+                    if (status) status.textContent = error.message;
+                }
+            });
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'recent-delete';
+            remove.title = 'Remove from cloud';
+            remove.setAttribute('aria-label', `Remove saved cloud PC ${item.host_name || item.host_id}`);
+            remove.innerHTML = '<i class="fa fa-trash" aria-hidden="true"></i>';
+            remove.addEventListener('click', async () => {
+                await removeCloudInvitation(item.invitation_id);
+                await renderCloudInvitations();
+            });
+            row.append(main, remove);
+            container.append(row);
+        }
+    } catch (error) {
+        const status = document.getElementById('accountStatus');
+        if (status) status.textContent = error.message;
+    }
+}
+
+function showAccountModal() {
+    document.getElementById('accountModal')?.classList.add('active');
+    accountRefresh();
+}
+
+function hideAccountModal(event) {
+    if (event && event.target !== event.currentTarget) return;
+    document.getElementById('accountModal')?.classList.remove('active');
+}
+
+function loadSavedInvitations() {
+    try {
+        const value = JSON.parse(localStorage.getItem(SAVED_INVITATIONS_KEY) || '[]');
+        return Array.isArray(value)
+            ? value.filter(item => item && typeof item.token === 'string').slice(0, MAX_SAVED_INVITATIONS)
+            : [];
+    } catch {
+        return [];
+    }
+}
+
+function saveSavedInvitation(invitation) {
+    if (!invitation || typeof invitation.token !== 'string') return;
+    const saved = loadSavedInvitations().filter(item => item.invitationId !== invitation.invitationId);
+    saved.unshift({
+        token: invitation.token,
+        hostId: invitation.hostId,
+        hostName: invitation.hostName || invitation.hostId,
+        invitationId: invitation.invitationId,
+        expiresAtUtc: invitation.expiresAtUtc || null,
+        oneTime: Boolean(invitation.oneTime),
+        savedAtUtc: new Date().toISOString(),
+    });
+    try {
+        localStorage.setItem(SAVED_INVITATIONS_KEY, JSON.stringify(saved.slice(0, MAX_SAVED_INVITATIONS)));
+    } catch (error) {
+        if (window.RC_VERBOSE) console.warn('Could not save invitation locally', error);
+        return;
+    }
+    renderSavedInvitations();
+    saveCloudInvitation(invitation).catch(() => {});
+}
+
+function removeSavedInvitation(invitationId) {
+    const saved = loadSavedInvitations().filter(item => item.invitationId !== invitationId);
+    try { localStorage.setItem(SAVED_INVITATIONS_KEY, JSON.stringify(saved)); }
+    catch (error) {
+        if (window.RC_VERBOSE) console.warn('Could not remove invitation locally', error);
+    }
+    renderSavedInvitations();
+    removeCloudInvitation(invitationId).catch(() => {});
+}
+
+function renderSavedInvitations() {
+    const container = document.getElementById('savedInvitations');
+    if (!container) return;
+    container.replaceChildren();
+    const saved = loadSavedInvitations();
+    if (!saved.length) {
+        container.hidden = true;
+        return;
+    }
+    container.hidden = false;
+    for (const item of saved) {
+        const row = document.createElement('div');
+        row.className = 'saved-invitation';
+        const main = document.createElement('button');
+        main.type = 'button';
+        main.className = 'saved-invitation-main btn btn-ghost';
+        const name = document.createElement('span');
+        name.className = 'saved-invitation-name';
+        name.textContent = item.hostName || item.hostId;
+        const detail = document.createElement('span');
+        detail.className = 'saved-invitation-detail';
+        const expires = item.expiresAtUtc ? new Date(item.expiresAtUtc) : null;
+        detail.textContent = expires && !Number.isNaN(expires.getTime())
+            ? `Saved locally · invitation ends ${expires.toLocaleString()}`
+            : `Saved locally · ${item.oneTime ? 'one-time access' : 'reusable access'}`;
+        main.append(name, detail);
+        main.addEventListener('click', () => {
+            const input = document.getElementById('invitationInput');
+            if (input) input.value = item.token;
+            const form = document.getElementById('invitationForm');
+            if (form) form.requestSubmit();
+        });
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'recent-delete';
+        remove.title = 'Remove saved invitation';
+        remove.setAttribute('aria-label', `Remove saved invitation for ${item.hostName || item.hostId}`);
+        remove.innerHTML = '<i class="fa fa-trash" aria-hidden="true"></i>';
+        remove.addEventListener('click', () => removeSavedInvitation(item.invitationId));
+        row.append(main, remove);
+        container.append(row);
+    }
+}
+
+async function createSdpAuthenticationTag(type, sessionId, sdp, opaqueSessionKey = activeSessionKey) {
+    if (typeof opaqueSessionKey !== 'string') throw new Error('The invitation session key is unavailable.');
+    const key = await crypto.subtle.importKey(
+        'raw', decodeBase64Url(opaqueSessionKey), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const message = new TextEncoder().encode(`remote-control/sdp/v1|${type}|${sessionId}|${sdp}`);
+    const signature = new Uint8Array(await crypto.subtle.sign('HMAC', key, message));
+    return btoa(String.fromCharCode(...signature)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function verifySdpAuthenticationTag(type, sessionId, sdp, tag, opaqueSessionKey = activeSessionKey) {
+    if (typeof tag !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(tag)) return false;
+    const expected = await createSdpAuthenticationTag(type, sessionId, sdp, opaqueSessionKey);
+    const left = decodeBase64Url(expected);
+    const right = decodeBase64Url(tag);
+    if (left.length !== right.length) return false;
+    let difference = 0;
+    for (let index = 0; index < left.length; index++) difference |= left[index] ^ right[index];
+    return difference === 0;
+}
+
 socket.on('connect_error', (err) => {
     console.error('Socket connect error', err);
 });
 
 let isConnected = false;
 let selectedHost = null;
-let selectedHostName = null;
-let tabSwitchTimer = null;
 let viewSwitchTimer = null;
 let keyboardTabSwitchTimer = null;
 let activeSessionId = null;
+let activeSessionKey = null;
+let retryInvitation = null;
+let invitationSubmitting = false;
+const SAVED_INVITATIONS_KEY = 'remoteControl.savedInvitations.v1';
+const MAX_SAVED_INVITATIONS = 12;
+const ACCOUNT_TOKEN_KEY = 'remoteControl.accountToken.v1';
+let accountToken = '';
+let accountMasterKey = null;
 let rtcSetupGeneration = 0;
 let pointerChannel = null;
 let statsTimer = null;
@@ -35,9 +515,6 @@ const TAP_MAX_MS = 250;
 const TAP_MOVE_THRESHOLD = 10;
 const TOUCHPAD_DRAG_THRESHOLD = 4;
 const TOUCHPAD_SENSITIVITY = 1.6;
-
-const __hostItems = [];
-const __recentItems = [];
 
 let noticeTimer = null;
 let noticeHideTimer = null;
@@ -88,30 +565,8 @@ function getStatusElement() {
     return state;
 }
 
-function escapeHtml(value) {
-    return String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
-}
-
-function setListMessage(listId, message, type = 'info') {
-    const list = document.getElementById(listId);
-    if (!list) return;
-    const messageElement = document.getElementById(`${listId}Message`);
-    if (!messageElement) return;
-    messageElement.className = `list-message-overlay ${type}`;
-    messageElement.innerHTML = `<i class="fa ${type === 'loading' ? 'fa-spinner fa-spin' : type === 'error' ? 'fa-exclamation-circle' : 'fa-info-circle'}"></i><span>${escapeHtml(message)}</span>`;
-}
-
-function clearListMessage(listId) {
-    const messageElement = document.getElementById(`${listId}Message`);
-    if (!messageElement) return;
-    messageElement.className = 'list-message-overlay';
-    messageElement.textContent = '';
-}
-
 let isMobileBrowser = detectMobileBrowser();
 let isMobileTouchSession = () => isMobileBrowser;
-let retryPassword = '';
-let retryHostId = null;
 let suppressConnectionOverlay = false;
 let retryInProgress = false;
 let webrtcConnectionTimer = null;
@@ -129,7 +584,7 @@ let pinchGesture = null;
 let ignoreMouseUntil = 0;
 const STREAM_SETTINGS_STORAGE_KEY = 'remoteControl.streamSettings';
 const QUALITY_PROFILES = ['low', 'medium', 'high'];
-const CLIENT_CONNECT_TIMEOUT = 30000;
+const CLIENT_CONNECT_TIMEOUT = 90000;
 const WEBRTC_CONNECTION_TIMEOUT = 20000;
 
 const headerDragState = {
@@ -288,224 +743,30 @@ window.addEventListener('load', () => {
     window.addEventListener('pointerup', endHeaderDrag);
     window.addEventListener('resize', () => {
         updateHeaderWidth();
-        updateTabIndicator(document.querySelector('.tab-btn.active'));
     });
-    discoverHosts();
+    const invitationToken = new URLSearchParams(location.hash.slice(1)).get('invite');
+    if (invitationToken) {
+        history.replaceState(null, '', `${location.pathname}${location.search}`);
+        const input = document.getElementById('invitationInput');
+        if (input) {
+            input.value = invitationToken;
+            try {
+                const invitation = parseInvitation(invitationToken);
+                const hostName = invitation.hostName || invitation.hostId;
+                const expiry = invitation.expiresAtUtc
+                    ? new Date(invitation.expiresAtUtc).toLocaleString()
+                    : 'the owner cancels it';
+                document.getElementById('invitationInfo').textContent =
+                    `Invitation for ${hostName}. Accept by ${expiry}. Select Connect to continue.`;
+            } catch (error) {
+                document.getElementById('invitationInfo').textContent = error.message;
+            }
+        }
+    }
+    renderSavedInvitations();
+    accountRefresh();
     updateHeaderWidth();
-    updateTabIndicator(document.querySelector('.tab-btn.active'));
 });
-
-function switchTab(tab, event) {
-    const activeButton = event && event.currentTarget ? event.currentTarget : document.querySelector(`.tab-btn[data-tab="${tab}"]`);
-    const targetTab = document.getElementById('tab-' + tab);
-    const currentTab = document.querySelector('.tab-content.active');
-
-    if (!activeButton || !targetTab || targetTab === currentTab) {
-        updateTabIndicator(activeButton);
-        return;
-    }
-
-    clearTimeout(tabSwitchTimer);
-    document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.toggle('active', btn === activeButton));
-    if (currentTab) {
-        currentTab.classList.remove('active');
-    }
-    updateTabIndicator(activeButton);
-
-    const allTabs = document.querySelectorAll('.tab-btn');
-    allTabs.forEach(btn => {
-        const selected = btn === activeButton;
-        btn.setAttribute('aria-selected', String(selected));
-        btn.tabIndex = selected ? 0 : -1;
-    });
-
-    document.querySelectorAll('.tab-content').forEach(content => {
-        content.setAttribute('aria-hidden', String(content !== targetTab));
-    });
-
-    tabSwitchTimer = setTimeout(() => {
-        targetTab.classList.add('active');
-        if (tab === 'recent') renderRecentHosts();
-    }, 120);
-}
-
-function updateTabIndicator(activeButton) {
-    const tabs = document.querySelector('.tabs');
-    const indicator = document.querySelector('.tab-indicator');
-    if (!tabs || !indicator || !activeButton) return;
-
-    indicator.style.width = `${activeButton.offsetWidth}px`;
-    indicator.style.transform = `translate3d(${activeButton.offsetLeft}px, 0, 0)`;
-}
-
-function discoverHosts() {
-    setListMessage('hostList', 'Searching for hosts...', 'loading');
-
-    fetch('/api/discover-hosts')
-        .then(res => res.json())
-        .then(data => {
-            const hostList = document.getElementById('hostList');
-            hostList.innerHTML = '';
-            clearListMessage('hostList');
-            __hostItems.length = 0;
-            if (!data.hosts || data.hosts.length === 0) {
-                setListMessage('hostList', 'No hosts found');
-                return;
-            }
-            data.hosts.forEach(host => {
-                const item = document.createElement('div');
-                item.className = 'host-item';
-                const hostName = host.name || host.hostname || 'Unknown';
-                const hostId = host.host_id || host.address || 'Unknown';
-                item.innerHTML = `<div><span>${escapeHtml(hostName)}</span><span class="muted-text small-font">ID: ${escapeHtml(hostId)}</span></div>`;
-                item.onclick = () => showPasswordModal(hostId, item, hostName);
-                hostList.appendChild(item);
-                __hostItems.push({ element: item, text: `${hostName} ${hostId} ${host.hostname || ''} ${host.address || ''}`.toLowerCase() });
-            });
-            if (document.getElementById('hostSearch')?.value?.trim()) {
-                filterHosts();
-            }
-        })
-        .catch(() => {
-            const statusDiv = getStatusElement();
-            statusDiv.className = 'status error';
-            statusDiv.textContent = 'Search failed';
-            const hostList = document.getElementById('hostList');
-            if (__hostItems.length === 0) setListMessage('hostList', 'Search failed', 'error');
-            else clearListMessage('hostList');
-        });
-}
-
-function getRecentHosts() {
-    try {
-        const stored = JSON.parse(localStorage.getItem('remoteControl.recentHosts') || '[]');
-        if (!Array.isArray(stored)) return [];
-        const recent = stored.filter(host => host && typeof host.address === 'string').slice(0, 20)
-            .map(({ address, label, lastConnected }) => ({ address, label, lastConnected }));
-        // Migrate older history without retaining host passwords in browser storage.
-        localStorage.setItem('remoteControl.recentHosts', JSON.stringify(recent));
-        return recent;
-    } catch (_) { return []; }
-}
-
-function saveRecentHost(address = null, password = null, label = null) {
-    if (!address) return;
-    const recent = getRecentHosts().filter(host => host.address !== address);
-    recent.unshift({ address, label, lastConnected: Date.now() });
-    try { localStorage.setItem('remoteControl.recentHosts', JSON.stringify(recent.slice(0, 20))); } catch (_) {}
-}
-
-function renderRecentHosts() {
-    const recentList = document.getElementById('recentList');
-    if (!recentList) return;
-    recentList.innerHTML = '';
-    clearListMessage('recentList');
-    __recentItems.length = 0;
-    const recent = getRecentHosts();
-    if (!recent.length) {
-        setListMessage('recentList', 'No recent computers');
-        return;
-    }
-    recent.forEach(host => {
-        const item = document.createElement('div');
-        item.className = 'host-item';
-        item.innerHTML = `<div><span>${escapeHtml(host.label || 'Unknown')}</span><span class="muted-text small-font">ID: ${escapeHtml(host.address)}</span></div><button type="button" class="recent-delete" title="Remove from history" aria-label="Remove ${escapeHtml(host.label || host.address)} from history"><i class="fa fa-trash"></i></button>`;
-        item.onclick = () => reconnectRecentHost(host, item);
-        item.querySelector('.recent-delete').onclick = (event) => deleteRecentHost(host.address, event);
-        recentList.appendChild(item);
-        __recentItems.push({ element: item, text: `${host.label || 'Unknown'} ${host.address}`.toLowerCase() });
-    });
-    if (document.getElementById('recentSearch')?.value?.trim()) {
-        filterRecentHosts();
-    }
-}
-
-function deleteRecentHost(address, event) {
-    event?.stopPropagation();
-    const recent = getRecentHosts().filter(host => host.address && host.address !== null && host.address !== address);
-    try {
-        localStorage.setItem('remoteControl.recentHosts', JSON.stringify(recent));
-    } catch { }
-    renderRecentHosts();
-}
-
-function reconnectRecentHost(host, element) {
-    showPasswordModal(host.address, element, host.label || null);
-}
-
-function filterHosts() {
-    const q = document.getElementById('hostSearch').value.trim().toLowerCase();
-    __hostItems.forEach(it => {
-        it.element.style.display = (!q || q === '' || it.text.includes(q)) ? '' : 'none';
-    });
-    const visibleItems = __hostItems.filter(it => it.element.style.display !== 'none');
-    const hostList = document.getElementById('hostList');
-    if (hostList) {
-        clearListMessage('hostList');
-        if (visibleItems.length === 0 && q.length > 0) {
-            setListMessage('hostList', 'No matches found');
-        }
-    }
-}
-
-function filterRecentHosts() {
-    const q = document.getElementById('recentSearch').value.trim().toLowerCase();
-    __recentItems.forEach(it => {
-        it.element.style.display = (!q || q === '' || it.text.includes(q)) ? '' : 'none';
-    });
-    const visibleItems = __recentItems.filter(it => it.element.style.display !== 'none');
-    const recentList = document.getElementById('recentList');
-    if (recentList) {
-        clearListMessage('recentList');
-        if (visibleItems.length === 0 && q.length > 0) {
-            setListMessage('recentList', 'No matches found');
-        }
-    }
-}
-
-function showPasswordModal(targetAddress, element, hostName = null) {
-    setPasswordModalPending(false);
-    document.querySelectorAll('.host-item').forEach(el => el.classList.remove('selected'));
-    if (element) element.classList.add('selected');
-    selectedHost = targetAddress;
-    selectedHostName = hostName;
-    const modalInfo = document.getElementById('modalHostInfo');
-    modalInfo.textContent = `Connecting to ${hostName || targetAddress}`;
-    const passwordError = document.getElementById('passwordError');
-    if (passwordError) passwordError.textContent = '';
-    document.getElementById('passwordInput').value = '';
-    document.getElementById('passwordModal').classList.add('active');
-    document.getElementById('passwordInput').focus();
-}
-
-function setPasswordModalPending(pending) {
-    const modal = document.getElementById('passwordModal');
-    const input = document.getElementById('passwordInput');
-    const cancelButton = document.getElementById('passwordCancelButton');
-    const connectButton = document.getElementById('passwordConnectButton');
-    if (!modal || !input || !cancelButton || !connectButton) return;
-
-    modal.classList.toggle('is-pending', pending);
-    input.disabled = pending;
-    cancelButton.disabled = pending;
-    connectButton.disabled = pending;
-    connectButton.innerHTML = pending
-        ? '<i class="fa fa-spinner fa-spin"></i> Connecting...'
-        : 'Connect';
-}
-
-function showAuthenticationError() {
-    const passwordInput = document.getElementById('passwordInput');
-    const passwordError = document.getElementById('passwordError');
-    showNotice('', 'info');
-    setPasswordModalPending(false);
-    if (passwordError) passwordError.textContent = 'Authentication failed. Enter the correct host password.';
-    if (passwordInput) {
-        passwordInput.focus();
-        passwordInput.select();
-    }
-    document.getElementById('passwordModal')?.classList.add('active');
-}
 
 function showSetupModal() {
     document.getElementById('setupModal').classList.add('active');
@@ -514,30 +775,6 @@ function showSetupModal() {
 function hideSetupModal(event) {
     if (event && event.target !== event.currentTarget) return;
     document.getElementById('setupModal').classList.remove('active');
-}
-
-function hidePasswordModal(event) {
-    if (event && event.target !== event.currentTarget) return;
-    if (document.getElementById('passwordModal')?.classList.contains('is-pending')) return;
-    document.getElementById('passwordModal').classList.remove('active');
-}
-
-function cancelPasswordModal() {
-    if (document.getElementById('passwordModal')?.classList.contains('is-pending')) return;
-    hidePasswordModal();
-    selectedHost = null;
-}
-
-function submitPasswordModal(event) {
-    event.preventDefault();
-    const passwordInput = document.getElementById('passwordInput');
-    const password = passwordInput.value || '';
-    if (!password.trim()) {
-        passwordInput.focus();
-        return;
-    }
-    setPasswordModalPending(true);
-    connectToHost(selectedHost, password, selectedHostName);
 }
 
 function clearConnectAttemptTimer() {
@@ -569,11 +806,12 @@ function startConnectAttemptTimer(address, attemptId) {
         if (attemptId !== connectAttemptId || selectedHost !== address) return;
         connectAttemptTimer = null;
         connectAttemptId++;
-        setPasswordModalPending(false);
+        const invitationButton = document.getElementById('invitationConnectButton');
+        if (invitationButton) invitationButton.disabled = false;
         const statusDiv = getStatusElement();
         statusDiv.className = 'status error';
         statusDiv.textContent = 'Connection timed out. The host did not respond.';
-        fetch('/api/disconnect', {
+        apiFetch('/api/disconnect', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ socket_id: socket.id })
@@ -581,52 +819,125 @@ function startConnectAttemptTimer(address, attemptId) {
     }, CLIENT_CONNECT_TIMEOUT);
 }
 
-function connectToHost(address, password, hostName = null) {
-    const statusDiv = getStatusElement();
-    if (!address) {
-        setPasswordModalPending(false);
-        statusDiv.className = 'status error';
-        statusDiv.textContent = 'No host selected';
-        return;
+async function submitInvitation(event) {
+    event.preventDefault();
+    const input = document.getElementById('invitationInput');
+    const info = document.getElementById('invitationInfo');
+    try {
+        const invitation = parseInvitation(input.value);
+        if (info) info.textContent = `Connecting to ${invitation.hostName || invitation.hostId}...`;
+        await connectUsingInvitation(invitation);
+    } catch (error) {
+        if (info) info.textContent = error.message || 'Could not use this invitation.';
+        showNotice(error.message || 'Could not use this invitation.', 'error');
     }
+}
 
-    hideConnectionOverlay();
-    retryPassword = password;
-    retryHostId = address;
-    const attemptId = ++connectAttemptId;
-    startConnectAttemptTimer(address, attemptId);
+async function waitForSocketConnection() {
+    if (socket.connected) return;
+    await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            socket.off('connect', connected);
+            reject(new Error('Could not connect to the relay. Please try again.'));
+        }, 10000);
+        const connected = () => {
+            clearTimeout(timer);
+            resolve();
+        };
+        socket.once('connect', connected);
+    });
+}
 
-    fetch('/api/connect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            host_id: address,
-            socket_id: socket.id,
-            password: password
-        })
-    })
-        .then(res => res.json())
-        .then(data => {
-            if (attemptId !== connectAttemptId) return;
-            if (window.RC_VERBOSE) console.log('[browser] connect response', data);
-            if (data.status === 'connected') {
-                saveRecentHost(address, password, hostName);
-                renderRecentHosts();
-            } else {
-                clearConnectAttemptTimer();
-                setPasswordModalPending(false);
-                statusDiv.className = 'status error';
-                statusDiv.textContent = data.error || 'Connection failed';
-            }
-        })
-        .catch((err) => {
-            if (attemptId !== connectAttemptId) return;
-            console.error('[browser] connect request failed', err);
-            clearConnectAttemptTimer();
-            setPasswordModalPending(false);
-            statusDiv.className = 'status error';
-            statusDiv.textContent = 'Connection error';
+async function disconnectPendingInvitation(sessionId) {
+    try {
+        await apiFetch('/api/disconnect', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ socket_id: socket.id, session_id: sessionId }),
         });
+    } catch (error) {
+        if (window.RC_VERBOSE) console.warn('Could not cancel pending invitation login', error);
+    }
+}
+
+async function connectUsingInvitation(invitation) {
+    if (!invitation || typeof invitation.token !== 'string') throw new Error('Invalid invitation.');
+    if (!socket.connected) await waitForSocketConnection();
+    if (invitationSubmitting) return;
+    invitationSubmitting = true;
+    activeSessionKey = null;
+    retryInvitation = invitation;
+    selectedHost = invitation.hostId;
+    hideConnectionOverlay();
+    const attemptId = ++connectAttemptId;
+    startConnectAttemptTimer(selectedHost, attemptId);
+    const button = document.getElementById('invitationConnectButton');
+    if (button) button.disabled = true;
+    const statusDiv = getStatusElement();
+    statusDiv.className = 'status loading';
+    statusDiv.textContent = 'Verifying invitation...';
+    let pendingSessionId = null;
+    try {
+        const { client, ready } = await opaqueClientModule;
+        await ready;
+        const login = client.startLogin({ password: invitation.code });
+        const challengeResponse = await apiFetch('/api/opaque/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                host_id: invitation.hostId,
+                invitation_id: invitation.invitationId,
+                start_login_request: login.startLoginRequest,
+                socket_id: socket.id,
+            }),
+        });
+        const challenge = await challengeResponse.json();
+        if (!challengeResponse.ok || challenge.status !== 'challenge_ready') {
+            throw new Error(challenge.error || 'The invitation could not be verified.');
+        }
+        pendingSessionId = challenge.session_id;
+        const finish = client.finishLogin({
+            clientLoginState: login.clientLoginState,
+            loginResponse: challenge.login_response,
+            password: invitation.code,
+            keyStretching: OPAQUE_KEY_STRETCHING,
+        });
+        if (!finish || finish.serverStaticPublicKey !== invitation.serverPublicKey) {
+            await disconnectPendingInvitation(pendingSessionId);
+            pendingSessionId = null;
+            throw new Error('Invitation verification failed. Check the link or ask the owner for a new one.');
+        }
+        activeSessionKey = finish.sessionKey;
+        statusDiv.textContent = 'Waiting for the host owner...';
+        const finishResponse = await apiFetch('/api/opaque/finish', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                finish_login_request: finish.finishLoginRequest,
+                session_id: challenge.session_id,
+                socket_id: socket.id,
+            }),
+        });
+        const result = await finishResponse.json();
+        if (!finishResponse.ok || result.status !== 'connected') {
+            activeSessionKey = null;
+            throw new Error(result.error || 'The host did not approve the connection.');
+        }
+        saveSavedInvitation(invitation);
+    } catch (error) {
+        if (pendingSessionId) await disconnectPendingInvitation(pendingSessionId);
+        if (attemptId === connectAttemptId) {
+            clearConnectAttemptTimer();
+            if (button) button.disabled = false;
+            statusDiv.className = 'status error';
+            statusDiv.textContent = error.message || 'Could not connect using this invitation.';
+            const info = document.getElementById('invitationInfo');
+            if (info) info.textContent = error.message || 'Could not connect using this invitation.';
+        }
+        activeSessionKey = null;
+    } finally {
+        invitationSubmitting = false;
+    }
 }
 
 function showConnectionOverlay(title, message) {
@@ -656,7 +967,7 @@ async function failWebRTCConnection(statusMessage, overlayMessage) {
     statusDiv.className = 'status error';
     statusDiv.textContent = statusMessage;
     showConnectionOverlay('Connection failed', overlayMessage);
-    fetch('/api/disconnect', {
+    apiFetch('/api/disconnect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ socket_id: socket.id, session_id: endedSessionId })
@@ -670,14 +981,14 @@ async function retryConnection() {
 
     retryInProgress = true;
     hideConnectionOverlay();
-    if (!retryHostId || !retryPassword) {
+    if (!retryInvitation) {
         retryInProgress = false;
         disconnectAndBack();
         return;
     }
 
     suppressConnectionOverlay = true;
-    selectedHost = retryHostId;
+    selectedHost = retryInvitation.hostId;
     const endedSessionId = activeSessionId;
     await closeWebRTCConnection();
     hideConnectionOverlay();
@@ -689,35 +1000,12 @@ async function retryConnection() {
     }
 
     try {
-        if (endedSessionId) await fetch('/api/disconnect', {
+        if (endedSessionId) await apiFetch('/api/disconnect', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ socket_id: socket.id, session_id: endedSessionId })
         });
-        const res = await fetch('/api/connect', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                host_id: retryHostId,
-                socket_id: socket.id,
-                password: retryPassword
-            })
-        });
-        const data = await res.json();
-        if (window.RC_VERBOSE) console.log('[browser] retry response', data);
-        if (data.status === 'connected') {
-            suppressConnectionOverlay = false;
-            if (statusDiv) {
-                statusDiv.className = 'status loading';
-                statusDiv.textContent = 'Waiting for host authorization...';
-            }
-        } else {
-            suppressConnectionOverlay = false;
-            if (statusDiv) {
-                statusDiv.className = 'status error';
-                statusDiv.textContent = data.error || 'Retry failed';
-            }
-            showConnectionOverlay('Retry failed', data.error || 'Connection could not be restored.');
-        }
+        suppressConnectionOverlay = false;
+        await connectUsingInvitation(retryInvitation);
     } catch (err) {
         console.error('[browser] retry request failed', err);
         suppressConnectionOverlay = false;
@@ -735,6 +1023,7 @@ async function closeWebRTCConnection() {
     releaseAllInputs();
     rtcSetupGeneration++;
     activeSessionId = null;
+    activeSessionKey = null;
     clearWebRTCConnectionTimer();
     clearInterval(statsTimer);
     statsTimer = null;
@@ -909,7 +1198,7 @@ async function startWebRTCSession() {
     if (!selectedHost || !activeSessionId) throw new Error('No authorized host session');
     const generation = ++rtcSetupGeneration;
     const sessionId = activeSessionId;
-    const response = await fetch('/api/rtc-config', { cache: 'no-store' });
+    const response = await apiFetch('/api/rtc-config', { cache: 'no-store' });
     if (!response.ok) throw new Error('Could not load connection configuration');
     const config = await response.json();
     if (!Array.isArray(config.iceServers)) throw new Error('Invalid connection configuration');
@@ -1028,13 +1317,24 @@ async function startWebRTCSession() {
     };
     await pc.setLocalDescription(await pc.createOffer());
     if (pc !== webrtcPeer) return;
-    socket.emit('webrtc_offer', { browser_sid: socket.id, session_id: sessionId, offer: pc.localDescription.toJSON() });
+    const offer = pc.localDescription.toJSON();
+    const offerPayload = { browser_sid: socket.id, session_id: sessionId, offer };
+    if (activeSessionKey) {
+        offerPayload.auth_tag = await createSdpAuthenticationTag('offer', sessionId, offer.sdp);
+        if (pc !== webrtcPeer || sessionId !== activeSessionId) return;
+    }
+    socket.emit('webrtc_offer', offerPayload);
 }
 
 socket.on('webrtc_answer', async data => {
     const pc = webrtcPeer;
     if (!pc || !data || data.browser_sid !== socket.id || data.session_id !== activeSessionId) return;
     try {
+        if (activeSessionKey && !await verifySdpAuthenticationTag(
+            'answer', data.session_id, data.answer?.sdp, data.auth_tag)) {
+            throw new Error('The WebRTC answer did not authenticate.');
+        }
+        if (pc !== webrtcPeer || data.session_id !== activeSessionId) return;
         await pc.setRemoteDescription(data.answer);
         if (pc !== webrtcPeer) return;
         remoteDescriptionSet = true;
@@ -1073,8 +1373,6 @@ socket.on('session_ready', async (data) => {
             if (webrtcPeer) await closeWebRTCConnection();
             activeSessionId = data.session_id;
             clearConnectAttemptTimer();
-            setPasswordModalPending(false);
-            hidePasswordModal();
             statusDiv.className = 'status loading';
             statusDiv.textContent = 'Connecting via WebRTC...';
             await startWebRTCSession();
@@ -1096,7 +1394,10 @@ socket.on('session_denied', (data) => {
         const isThisHost = data && data.host_id && selectedHost && data.host_id === selectedHost;
         if (isThisBrowser || isThisHost) {
             clearConnectAttemptTimer();
-            showAuthenticationError();
+            const info = document.getElementById('invitationInfo');
+            const message = 'The invitation was rejected or the host owner did not approve the connection.';
+            if (info) info.textContent = message;
+            showNotice(message, 'error');
         }
     } catch (e) {
         console.error(e);
@@ -1700,15 +2001,14 @@ function disconnectAndBack() {
     const endedSessionId = activeSessionId;
     closeWebRTCConnection();
     try {
-        fetch('/api/disconnect', {
+        apiFetch('/api/disconnect', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ socket_id: socket.id, session_id: endedSessionId })
         }).catch(() => { });
     } catch (e) { }
     isConnected = false;
-    retryPassword = '';
-    retryHostId = null;
+    retryInvitation = null;
     hideConnectionOverlay();
     switchMainView('connect');
     showNotice('', 'info');
@@ -1738,7 +2038,6 @@ function switchMainView(targetView) {
         outgoingView.classList.add('view-leaving');
         incomingView.classList.remove('view-entering');
         if (targetView === 'connect') {
-            updateTabIndicator(document.querySelector('.tab-btn.active'));
         }
     });
 
@@ -1831,7 +2130,7 @@ window.addEventListener('beforeunload', (e) => {
     releaseAllInputs();
     try {
         if (isConnected) {
-            fetch('/api/disconnect', {
+            apiFetch('/api/disconnect', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ socket_id: socket.id, session_id: activeSessionId }),

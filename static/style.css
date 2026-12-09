@@ -113,6 +113,46 @@ body.screen-active .connect-header {
     color: var(--accent-strong);
 }
 
+.header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.account-modal {
+    width: min(520px, calc(100vw - 32px));
+}
+
+.account-modal label {
+    display: block;
+    margin: 12px 0 6px;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.account-modal input {
+    width: 100%;
+    min-height: 42px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text);
+}
+
+.account-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 14px;
+}
+
+.account-danger {
+    color: #ff9a9a;
+    border-color: rgba(255, 120, 120, 0.22);
+    margin-top: 10px;
+}
+
 .app-title {
     display: flex;
     align-items: center;
@@ -247,6 +287,79 @@ body.screen-active .connect-header {
     background: rgba(16, 22, 24, 0.96);
     border-color: rgba(255, 255, 255, 0.08);
     padding: 24px 28px 26px;
+}
+
+#invitationForm label {
+    display: block;
+    margin-bottom: 8px;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 700;
+}
+
+#invitationInput {
+    display: block;
+    width: 100%;
+    min-height: 100px;
+    padding: 12px;
+    border: 1px solid rgba(134, 148, 149, 0.24);
+    border-radius: 10px;
+    background: rgba(15, 22, 23, 0.8);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    resize: vertical;
+}
+
+#invitationInput:focus {
+    outline: 2px solid rgba(99, 211, 177, 0.55);
+    outline-offset: 1px;
+}
+
+.saved-invitations {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 14px;
+}
+
+.saved-invitation {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 8px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.025);
+}
+
+.saved-invitation-main {
+    min-width: 0;
+    text-align: left;
+}
+
+.saved-invitation-name,
+.saved-invitation-detail {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.saved-invitation-name {
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 800;
+}
+
+.saved-invitation-detail {
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 11px;
 }
 
 .tabs {
