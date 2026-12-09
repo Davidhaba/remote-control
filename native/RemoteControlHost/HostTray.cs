@@ -15,15 +15,12 @@ internal sealed class HostTray : IDisposable
     private readonly OpaqueServerProcess opaque;
     private readonly HostOptions options;
     private readonly HostAccessIdentity identity;
-    private readonly bool requireOwnerApproval;
 
-    internal HostTray(Action stop, OpaqueServerProcess opaque,
-        HostOptions options, HostAccessIdentity identity, bool requireOwnerApproval)
+    internal HostTray(Action stop, OpaqueServerProcess opaque, HostOptions options, HostAccessIdentity identity)
     {
         this.opaque = opaque;
         this.options = options;
         this.identity = identity;
-        this.requireOwnerApproval = requireOwnerApproval;
         thread = new Thread(() => Run(stop)) { IsBackground = true, Name = "Remote Control tray" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
@@ -41,7 +38,7 @@ internal sealed class HostTray : IDisposable
             using var application = new ApplicationContext();
             context = application;
             using var menu = new ContextMenuStrip();
-            menu.Items.Add("Open host window", null, (_, _) => Safe(ShowDashboard));
+            menu.Items.Add("Open window", null, (_, _) => Safe(ShowDashboard));
             HostInvitationForm? invitationForm = null;
             void OpenInvitations()
             {
@@ -64,42 +61,19 @@ internal sealed class HostTray : IDisposable
             }
             menu.Items.Add("Manage invitations...", null, (_, _) => Safe(OpenInvitations));
             menu.Items.Add("Open logs folder", null, (_, _) => Safe(OpenLogs));
-            var requireApproval = new ToolStripMenuItem("Require approval for every connection")
-            {
-                Checked = requireOwnerApproval,
-                CheckOnClick = true,
-            };
-            var revertingApproval = false;
-            requireApproval.CheckedChanged += async (_, _) =>
-            {
-                if (revertingApproval) return;
-                try
-                {
-                    await HostAccessStore.SetRequireOwnerApprovalAsync(opaque, requireApproval.Checked);
-                    dashboard?.SetApprovalRequired(requireApproval.Checked);
-                }
-                catch (Exception ex)
-                {
-                    revertingApproval = true;
-                    requireApproval.Checked = !requireApproval.Checked;
-                    revertingApproval = false;
-                    dashboard?.SetApprovalRequired(requireApproval.Checked);
-                    HostLog.Error("Could not save the connection approval setting.", ex);
-                }
-            };
-            menu.Items.Add(requireApproval);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, (_, _) => Safe(ExitHost));
             using var icon = new NotifyIcon {
                 Icon = SystemIcons.Application, Text = "Remote Control Host", ContextMenuStrip = menu, Visible = true
             };
             dashboard = new HostDashboardForm(
-                options, requireOwnerApproval,
+                options,
                 () => Safe(OpenInvitations),
                 () => Safe(OpenLogs),
                 () => Safe(ExitHost));
             icon.DoubleClick += (_, _) => Safe(ShowDashboard);
-            dashboard.Show();
+            if (!options.NoWindow)
+                dashboard.Show();
             ready.Set();
             try { Application.Run(application); }
             finally
@@ -137,11 +111,11 @@ internal sealed class HostTray : IDisposable
         catch (InvalidOperationException) { }
     }
 
-    internal Task<bool> ConfirmConnectionAsync(string browserName, CancellationToken cancellationToken)
+    internal Task<ConnectionApprovalResult> ConfirmConnectionAsync(string browserName, CancellationToken cancellationToken)
     {
-        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<ConnectionApprovalResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (dispatcher is not { IsDisposed: false, IsHandleCreated: true })
-            return Task.FromResult(false);
+            return Task.FromResult(new ConnectionApprovalResult(false, false));
         try
         {
             dispatcher.BeginInvoke((Action)(() =>
@@ -156,7 +130,7 @@ internal sealed class HostTray : IDisposable
                         MinimizeBox = false,
                         MaximizeBox = false,
                         ShowInTaskbar = true,
-                        ClientSize = new Size(440, 145),
+                        ClientSize = new Size(460, 185),
                         TopMost = true,
                     };
                     var message = new Label
@@ -164,23 +138,29 @@ internal sealed class HostTray : IDisposable
                         Text = $"Allow {browserName} to connect to and control this computer?",
                         AutoSize = false,
                         Location = new Point(16, 16),
-                        Size = new Size(408, 48),
+                        Size = new Size(428, 44),
+                    };
+                    var alwaysAllow = new CheckBox
+                    {
+                        Text = "Always allow this invitation (don't ask again)",
+                        AutoSize = true,
+                        Location = new Point(16, 66),
                     };
                     var allow = new Button
                     {
                         Text = "Allow",
                         DialogResult = DialogResult.Yes,
-                        Location = new Point(240, 92),
+                        Location = new Point(264, 132),
                         Size = new Size(88, 30),
                     };
                     var deny = new Button
                     {
                         Text = "Deny",
                         DialogResult = DialogResult.No,
-                        Location = new Point(336, 92),
+                        Location = new Point(360, 132),
                         Size = new Size(88, 30),
                     };
-                    dialog.Controls.AddRange([message, allow, deny]);
+                    dialog.Controls.AddRange([message, alwaysAllow, allow, deny]);
                     dialog.AcceptButton = allow;
                     dialog.CancelButton = deny;
                     using var timeout = new System.Windows.Forms.Timer { Interval = 30_000 };
@@ -193,7 +173,7 @@ internal sealed class HostTray : IDisposable
                     timeout.Start();
                     var approved = dialog.ShowDialog() == DialogResult.Yes;
                     dashboard?.SetConnectionStatus("Connected to relay; waiting for an invitation.", connected: true);
-                    completion.TrySetResult(approved);
+                    completion.TrySetResult(new ConnectionApprovalResult(approved, approved && alwaysAllow.Checked));
                 }
                 catch (Exception ex)
                 {
@@ -203,10 +183,13 @@ internal sealed class HostTray : IDisposable
         }
         catch (InvalidOperationException)
         {
-            return Task.FromResult(false);
+            return Task.FromResult(new ConnectionApprovalResult(false, false));
         }
+
         return completion.Task.WaitAsync(cancellationToken);
     }
+
+    internal sealed record ConnectionApprovalResult(bool Approved, bool AlwaysAllow);
 
     private static void Safe(Action action)
     {

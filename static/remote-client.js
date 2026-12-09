@@ -129,7 +129,7 @@ function accountHeaders() {
 }
 
 async function accountRegister() {
-    const email = document.getElementById('accountEmail')?.value.trim().toLower();
+    const email = document.getElementById('accountEmail')?.value.trim().toLowerCase();
     const password = document.getElementById('accountPassword')?.value || '';
     const status = document.getElementById('accountStatus');
     try {
@@ -154,7 +154,7 @@ async function accountRegister() {
 }
 
 async function accountLogin() {
-    const email = document.getElementById('accountEmail')?.value.trim().toLower();
+    const email = document.getElementById('accountEmail')?.value.trim().toLowerCase();
     const password = document.getElementById('accountPassword')?.value || '';
     const status = document.getElementById('accountStatus');
     try {

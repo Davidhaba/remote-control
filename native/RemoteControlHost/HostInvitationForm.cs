@@ -11,6 +11,8 @@ internal sealed class HostInvitationForm : Form
     private readonly TextBox clientOrigin = new();
     private readonly Label clientOriginNotice = new();
     private readonly ComboBox accessMode = new();
+    private readonly CheckBox createRequireApproval = new();
+    private readonly CheckBox selectedRequireApproval = new();
     private readonly ListView invitations = new();
     private readonly TextBox code = new();
     private readonly TextBox link = new();
@@ -19,6 +21,7 @@ internal sealed class HostInvitationForm : Form
     private readonly Button copyCodeButton = new();
     private readonly Button copyLinkButton = new();
     private readonly Button revokeButton = new();
+    private bool syncingApprovalSetting;
     private readonly System.Windows.Forms.Timer refreshTimer = new() { Interval = 1000 };
     private IReadOnlyList<HostInvitation> entries = [];
 
@@ -29,8 +32,8 @@ internal sealed class HostInvitationForm : Form
         this.identity = identity;
         Text = "Manage remote access invitations";
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new System.Drawing.Size(760, 560);
-        Size = new System.Drawing.Size(900, 640);
+        MinimumSize = new System.Drawing.Size(760, 700);
+        Size = new System.Drawing.Size(920, 800);
         BuildControls();
         Load += LoadAsync;
         var refreshCount = 0;
@@ -39,7 +42,7 @@ internal sealed class HostInvitationForm : Form
             RenderInvitationRows();
             if (++refreshCount < 5) return;
             refreshCount = 0;
-            try { await ReloadInvitationsAsync(); }
+            try { await RefreshInvitationRowsAsync(); }
             catch (Exception ex) { ShowError("Could not refresh invitations.", ex); }
         };
         FormClosed += (_, _) => refreshTimer.Stop();
@@ -56,9 +59,9 @@ internal sealed class HostInvitationForm : Form
         };
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 60));
         Controls.Add(root);
 
         var originPanel = new TableLayoutPanel { Dock = DockStyle.Top, ColumnCount = 2, RowCount = 2, AutoSize = true };
@@ -88,7 +91,7 @@ internal sealed class HostInvitationForm : Form
         originPanel.Controls.Add(clientOriginNotice, 1, 1);
         root.Controls.Add(originPanel, 0, 0);
 
-        var createPanel = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = false };
+        var createPanel = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = true };
         accessMode.DropDownStyle = ComboBoxStyle.DropDownList;
         accessMode.Items.AddRange(["One-time (5-minute reconnect window)", "Reusable until revoked"]);
         accessMode.SelectedIndex = 0;
@@ -96,7 +99,12 @@ internal sealed class HostInvitationForm : Form
         createButton.Text = "Create invitation";
         createButton.AutoSize = true;
         createButton.Click += CreateInvitation;
+        createRequireApproval.Text = "Ask before each connection";
+        createRequireApproval.Checked = true;
+        createRequireApproval.AutoSize = true;
+        createRequireApproval.Margin = new Padding(6, 8, 6, 3);
         createPanel.Controls.Add(accessMode);
+        createPanel.Controls.Add(createRequireApproval);
         createPanel.Controls.Add(createButton);
         root.Controls.Add(createPanel, 0, 1);
 
@@ -108,6 +116,7 @@ internal sealed class HostInvitationForm : Form
         invitations.Columns.Add("Created", 150);
         invitations.Columns.Add("Accept by (UTC)", 170);
         invitations.Columns.Add("Access", 110);
+        invitations.Columns.Add("Approval", 130);
         invitations.Columns.Add("Status", 300);
         invitations.SelectedIndexChanged += (_, _) => ShowSelectedInvitation();
         root.Controls.Add(invitations, 0, 2);
@@ -122,19 +131,22 @@ internal sealed class HostInvitationForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 3,
-            RowCount = 4,
+            RowCount = 6,
             AutoSize = false,
         };
         details.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         details.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         details.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         details.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        details.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        details.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
         details.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        details.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        details.RowStyles.Add(new RowStyle(SizeType.Absolute, 128));
+        details.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        details.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         AddDetailLabel(details, "Invitation code", 0);
         code.Multiline = true;
         code.ReadOnly = true;
+        code.WordWrap = true;
         code.Dock = DockStyle.Fill;
         code.ScrollBars = ScrollBars.Vertical;
         details.Controls.Add(code, 1, 1);
@@ -145,6 +157,7 @@ internal sealed class HostInvitationForm : Form
         AddDetailLabel(details, "Invitation link", 2);
         link.Multiline = true;
         link.ReadOnly = true;
+        link.WordWrap = true;
         link.Dock = DockStyle.Fill;
         link.ScrollBars = ScrollBars.Vertical;
         details.Controls.Add(link, 1, 3);
@@ -156,8 +169,12 @@ internal sealed class HostInvitationForm : Form
         revokeButton.AutoSize = true;
         revokeButton.Click += RevokeInvitation;
         details.Controls.Add(revokeButton, 0, 4);
-        details.RowCount = 5;
-        details.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        selectedRequireApproval.Text = "Ask before each connection for this invitation";
+        selectedRequireApproval.AutoSize = true;
+        selectedRequireApproval.Enabled = false;
+        selectedRequireApproval.CheckedChanged += ChangeSelectedApproval;
+        details.Controls.Add(selectedRequireApproval, 0, 5);
+        details.SetColumnSpan(selectedRequireApproval, 3);
         root.Controls.Add(details, 0, 4);
     }
 
@@ -200,7 +217,8 @@ internal sealed class HostInvitationForm : Form
         try
         {
             await HostAccessStore.SetClientOriginAsync(opaque, origin);
-            var invitation = await HostAccessStore.CreateInvitationAsync(opaque, accessMode.SelectedIndex == 0);
+            var invitation = await HostAccessStore.CreateInvitationAsync(
+                opaque, accessMode.SelectedIndex == 0, createRequireApproval.Checked, options.Password);
             await ReloadInvitationsAsync(invitation.Id);
             status.Text = "Invitation created. Share the link or complete code only with the intended person.";
         }
@@ -232,6 +250,26 @@ internal sealed class HostInvitationForm : Form
         finally { revokeButton.Enabled = true; }
     }
 
+    private async void ChangeSelectedApproval(object? sender, EventArgs e)
+    {
+        if (syncingApprovalSetting || SelectedInvitation() is not { } invitation) return;
+        selectedRequireApproval.Enabled = false;
+        try
+        {
+            await HostAccessStore.SetInvitationApprovalRequiredAsync(
+                opaque, invitation.Id, selectedRequireApproval.Checked);
+            await ReloadInvitationsAsync(invitation.Id);
+            status.Text = selectedRequireApproval.Checked
+                ? "The host will ask before each connection using this invitation."
+                : "Owner approval is disabled for this invitation; its password is still required.";
+        }
+        catch (Exception ex)
+        {
+            ShowError("Could not update invitation approval settings.", ex);
+            await ReloadInvitationsAsync(invitation.Id);
+        }
+    }
+
     private async Task ReloadInvitationsAsync(string? selectInvitationId = null)
     {
         entries = (await HostAccessStore.GetInvitationsAsync(opaque))
@@ -240,13 +278,7 @@ internal sealed class HostInvitationForm : Form
         invitations.BeginUpdate();
         invitations.Items.Clear();
         foreach (var invitation in entries)
-        {
-            var item = new ListViewItem(invitation.CreatedAtUtc.ToLocalTime().ToString("g")) { Tag = invitation };
-            item.SubItems.Add(invitation.ExpiresAtUtc.ToString("yyyy-MM-dd HH:mm:ss"));
-            item.SubItems.Add(invitation.OneTime ? "One-time" : "Reusable");
-            item.SubItems.Add(StatusFor(invitation));
-            invitations.Items.Add(item);
-        }
+            invitations.Items.Add(CreateInvitationRow(invitation));
         invitations.EndUpdate();
         if (selectInvitationId is not null)
         {
@@ -263,11 +295,84 @@ internal sealed class HostInvitationForm : Form
         ShowSelectedInvitation();
     }
 
+    private async Task RefreshInvitationRowsAsync()
+    {
+        var refreshedEntries = (await HostAccessStore.GetInvitationsAsync(opaque))
+            .Where(invitation => !invitation.Revoked)
+            .OrderByDescending(invitation => invitation.CreatedAtUtc)
+            .ToArray();
+        if (IsDisposed) return;
+
+        var selectedInvitationId = SelectedInvitation()?.Id;
+        var refreshedById = refreshedEntries.ToDictionary(invitation => invitation.Id, StringComparer.Ordinal);
+        invitations.BeginUpdate();
+        for (var index = invitations.Items.Count - 1; index >= 0; index--)
+        {
+            var item = invitations.Items[index];
+            if (item.Tag is not HostInvitation current
+                || !refreshedById.TryGetValue(current.Id, out var refreshed))
+            {
+                invitations.Items.RemoveAt(index);
+                continue;
+            }
+            item.Tag = refreshed;
+            UpdateInvitationRow(item, refreshed);
+        }
+
+        var existingIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (ListViewItem item in invitations.Items)
+            if (item.Tag is HostInvitation invitation)
+                existingIds.Add(invitation.Id);
+
+        foreach (var invitation in refreshedEntries)
+        {
+            if (!existingIds.Add(invitation.Id)) continue;
+            var index = 0;
+            while (index < invitations.Items.Count
+                && invitations.Items[index].Tag is HostInvitation existing
+                && existing.CreatedAtUtc >= invitation.CreatedAtUtc)
+                index++;
+            invitations.Items.Insert(index, CreateInvitationRow(invitation));
+        }
+
+        entries = refreshedEntries;
+        invitations.EndUpdate();
+        if (selectedInvitationId is not null)
+        {
+            foreach (ListViewItem item in invitations.Items)
+            {
+                if (item.Tag is not HostInvitation invitation || invitation.Id != selectedInvitationId)
+                    continue;
+                item.Selected = true;
+                item.Focused = true;
+                break;
+            }
+        }
+        ShowSelectedInvitation();
+    }
+
     private void RenderInvitationRows()
     {
         foreach (ListViewItem item in invitations.Items)
             if (item.Tag is HostInvitation invitation)
-                item.SubItems[3].Text = StatusFor(invitation);
+                UpdateInvitationRow(item, invitation);
+    }
+
+    private static ListViewItem CreateInvitationRow(HostInvitation invitation)
+    {
+        var item = new ListViewItem(invitation.CreatedAtUtc.ToLocalTime().ToString("g")) { Tag = invitation };
+        item.SubItems.Add(invitation.ExpiresAtUtc.ToString("yyyy-MM-dd HH:mm:ss"));
+        item.SubItems.Add(invitation.OneTime ? "One-time" : "Reusable");
+        item.SubItems.Add("");
+        item.SubItems.Add("");
+        UpdateInvitationRow(item, invitation);
+        return item;
+    }
+
+    private static void UpdateInvitationRow(ListViewItem item, HostInvitation invitation)
+    {
+        item.SubItems[3].Text = invitation.RequireOwnerApproval ? "Required" : "Disabled";
+        item.SubItems[4].Text = StatusFor(invitation);
     }
 
     private static string StatusFor(HostInvitation invitation)
@@ -296,11 +401,19 @@ internal sealed class HostInvitationForm : Form
     {
         var invitation = SelectedInvitation();
         var originValid = TryGetClientOrigin(out var origin);
-        code.Text = invitation is null ? "" : BuildToken(options, identity, invitation);
-        link.Text = invitation is null || !originValid ? "" : $"{origin}/#invite={code.Text}";
+        var invitationCode = invitation is null ? "" : BuildToken(options, identity, invitation);
+        var invitationLink = invitation is null || !originValid ? "" : $"{origin}/#invite={invitationCode}";
+        if (code.Text != invitationCode)
+            code.Text = invitationCode;
+        if (link.Text != invitationLink)
+            link.Text = invitationLink;
         copyCodeButton.Enabled = invitation is not null;
         copyLinkButton.Enabled = invitation is not null && originValid;
         revokeButton.Enabled = invitation is { Revoked: false };
+        syncingApprovalSetting = true;
+        selectedRequireApproval.Checked = invitation?.RequireOwnerApproval ?? false;
+        selectedRequireApproval.Enabled = invitation is { Revoked: false };
+        syncingApprovalSetting = false;
     }
 
     private void UpdateClientOriginNotice()
@@ -330,6 +443,7 @@ internal sealed class HostInvitationForm : Form
             serverPublicKey = identity.ServerStaticPublicKey,
             expiresAtUtc = invitation.ExpiresAtUtc,
             oneTime = invitation.OneTime,
+            requireOwnerApproval = invitation.RequireOwnerApproval,
         });
         return Convert.ToBase64String(payload).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     }

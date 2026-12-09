@@ -7,11 +7,9 @@ internal sealed class HostDashboardForm : Form
 {
     private readonly Label connectionIndicator = new();
     private readonly Label connectionStatus = new();
-    private readonly Label approvalState = new();
 
     internal HostDashboardForm(
         HostOptions options,
-        bool requireOwnerApproval,
         Action openInvitations,
         Action openLogs,
         Action exitHost)
@@ -87,15 +85,43 @@ internal sealed class HostDashboardForm : Form
         AddDetail(details, "Relay", options.Relay.ToString(), 1);
         details.Controls.Add(new Label
         {
-            Text = "Connection approval",
+            Text = "Connection password",
             AutoSize = true,
             ForeColor = Color.DimGray,
             Margin = new Padding(0, 4, 12, 12),
         }, 0, 2);
-        approvalState.Text = requireOwnerApproval ? "Required for every connection" : "Disabled";
-        approvalState.AutoSize = true;
-        approvalState.Margin = new Padding(0, 4, 0, 12);
-        details.Controls.Add(approvalState, 1, 2);
+        var passwordPanel = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 8),
+        };
+        var password = new TextBox
+        {
+            Text = options.Password,
+            ReadOnly = true,
+            Width = 330,
+            UseSystemPasswordChar = false,
+            Margin = new Padding(0, 0, 8, 0),
+        };
+        var copyPassword = new Button
+        {
+            Text = "Copy",
+            AutoSize = true,
+            FlatStyle = FlatStyle.System,
+        };
+        copyPassword.Click += (_, _) =>
+        {
+            try
+            {
+                Clipboard.SetText(options.Password);
+                HostLog.Info("Connection password copied to clipboard.");
+            }
+            catch (Exception ex) { HostLog.Error("Could not copy the host password.", ex); }
+        };
+        passwordPanel.Controls.Add(password);
+        passwordPanel.Controls.Add(copyPassword);
+        details.Controls.Add(passwordPanel, 1, 2);
         root.Controls.Add(details, 0, 3);
 
         var actions = new FlowLayoutPanel
@@ -113,7 +139,7 @@ internal sealed class HostDashboardForm : Form
 
         var footer = new Label
         {
-            Text = "Closing this window hides it; the host keeps running in the system tray.",
+            Text = "Share the connection password separately from the invitation. Closing this window hides the host in the system tray.",
             AutoSize = true,
             ForeColor = Color.DimGray,
             Dock = DockStyle.Bottom,
@@ -134,9 +160,6 @@ internal sealed class HostDashboardForm : Form
         connectionStatus.Text = message;
         connectionIndicator.ForeColor = connected ? Color.ForestGreen : Color.DarkGoldenrod;
     }
-
-    internal void SetApprovalRequired(bool required) =>
-        approvalState.Text = required ? "Required for every connection" : "Disabled";
 
     private static void AddDetail(TableLayoutPanel panel, string title, string value, int row)
     {

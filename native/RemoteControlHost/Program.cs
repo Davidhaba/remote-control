@@ -17,6 +17,12 @@ internal static class Program
         {
             HostLog.Start(args.Contains("--debug"));
             var options = HostOptions.Parse(args);
+            options = options with
+            {
+                Password = string.IsNullOrEmpty(options.Password)
+                    ? HostOptions.GeneratePassword()
+                    : options.Password,
+            };
             HostLog.DebugEnabled = options.Debug;
             if (options.Help)
             {
@@ -46,7 +52,10 @@ internal static class Program
             {
                 await using var testHelper = OpaqueServerProcess.Start();
                 var testIdentity = await HostAccessStore.LoadOrCreateAsync(testHelper);
-                var testInvitation = await HostAccessStore.CreateInvitationAsync(testHelper, oneTime: true);
+                await HostAccessStore.ConfigurePasswordAsync(testHelper, options.Password);
+                var testInvitation = await HostAccessStore.CreateInvitationAsync(
+                    testHelper, oneTime: true, requireOwnerApproval: !options.TestNoOwnerApproval,
+                    password: options.Password);
                 Console.WriteLine(HostInvitationForm.BuildToken(options, testIdentity, testInvitation));
                 return 0;
             }
@@ -64,8 +73,7 @@ internal static class Program
             }
             await using var opaque = OpaqueServerProcess.Start();
             var identity = await HostAccessStore.LoadOrCreateAsync(opaque);
-            if (options.RequireOwnerApproval is { } requireApproval)
-                await HostAccessStore.SetRequireOwnerApprovalAsync(opaque, requireApproval);
+            await HostAccessStore.ConfigurePasswordAsync(opaque, options.Password);
             HostLog.Debug($"OPAQUE host identity fingerprint: {identity.Fingerprint}");
             var version = typeof(Program).Assembly.GetName().Version;
             HostLog.Info($"Remote Control Host {version}; host: {options.Id}; relay: {options.Relay}");
@@ -74,8 +82,7 @@ internal static class Program
             if (options.Media.TestSource) HostLog.Info("TEST MODE: synthetic video; Windows input injection is disabled.");
             if (!options.NoTray)
             {
-                var approvalRequired = await HostAccessStore.RequireOwnerApprovalAsync(opaque);
-                tray = new HostTray(stop.Cancel, opaque, options, identity, approvalRequired);
+                tray = new HostTray(stop.Cancel, opaque, options, identity);
                 tray.SetConnectionStatus("Connecting to relay…", connected: false);
             }
             var delay = 1;
@@ -148,24 +155,26 @@ internal sealed record HostOptions
     public const string DefaultRelay = "https://remote-control-ee7w.onrender.com";
     public Uri Relay { get; init; } = new(DefaultRelay);
     public string Id { get; init; } = Environment.MachineName.ToLowerInvariant();
+    public string Password { get; init; } = "";
     public MediaOptions Media { get; init; } = new();
     public bool Audio { get; init; } = true;
     public bool Diagnose { get; init; }
     public bool OpaqueInfo { get; init; }
     public bool TestCreateInvitation { get; init; }
+    public bool TestNoOwnerApproval { get; init; }
     public bool Help { get; init; }
     public bool Debug { get; init; }
     public bool NoTray { get; init; }
-    public bool? RequireOwnerApproval { get; init; }
+    public bool NoWindow { get; init; }
     public const string Usage = """
         RemoteControlHost_win64.exe [options] (64-bit Windows)
         RemoteControlHost_win32.exe [options] (32-bit Windows, x86 folder)
           --relay URL         Relay URL (default RELAY_URL or https://remote-control-ee7w.onrender.com)
           --id ID             Stable host ID (default computer name)
+          --password TEXT     Host connection password (default: randomly generated at startup)
           --debug             Detailed diagnostic file logging
+          --no-window         Hide the host window at startup; keep the tray icon
           --no-tray           Do not show the host window or tray icon
-          --require-owner-approval Require approval before every new connection (default)
-          --no-owner-approval Disable per-connection approval (use only on trusted hosts)
           --encoder NAME      auto, nvenc, qsv, amf, mf, software (default auto)
           --ffmpeg PATH       ffmpeg.exe (default alongside host, then PATH)
           --fps 15|30|60      Initial capture frame rate (default 60)
@@ -175,12 +184,19 @@ internal sealed record HostOptions
           --diagnose          Test actual capture/encoders locally and show results
           --opaque-info       Create or verify the local OPAQUE host identity and show its fingerprint
           --test-create-invitation Create a test-only invitation code on stdout, then exit
+          --test-no-owner-approval Allow a test invitation without host approval (test-only)
           --test-source       Synthetic screen, no injected input (testing only)
           --allow-insecure    Allow an HTTP relay outside loopback
           --help              Show this help
         Start the updated relay first. HTTPS is required outside localhost unless
         explicitly overridden. Input cannot bypass Windows UAC or secure desktops.
         """;
+
+    public static string GeneratePassword()
+    {
+        var value = Convert.ToBase64String(RandomNumberGenerator.GetBytes(18));
+        return value.TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
 
     public static HostOptions Parse(string[] args)
     {
@@ -196,10 +212,11 @@ internal sealed record HostOptions
                 "--debug" => o with { Debug = true },
                 "--opaque-info" => o with { OpaqueInfo = true },
                 "--test-create-invitation" => o with { TestCreateInvitation = true },
+                "--test-no-owner-approval" => o with { TestNoOwnerApproval = true },
+                "--no-window" => o with { NoWindow = true },
                 "--no-tray" => o with { NoTray = true },
                 "--id" => o with { Id = Value() },
-                "--require-owner-approval" => o with { RequireOwnerApproval = true },
-                "--no-owner-approval" => o with { RequireOwnerApproval = false },
+                "--password" => o with { Password = Value() },
                 "--encoder" => o with { Media = o.Media with { Encoder = Value() } },
                 "--ffmpeg" => o with { Media = o.Media with { FfmpegPath = Value() } },
                 "--fps" => o with { Media = o.Media with { Fps = int.Parse(Value()) } },
@@ -213,6 +230,8 @@ internal sealed record HostOptions
             HostOptions AllowInsecure() { insecure = true; return o; }
         }
         if (o.Help) return o;
+        if (o.TestNoOwnerApproval && !o.TestCreateInvitation)
+            throw new ArgumentException("--test-no-owner-approval requires --test-create-invitation.");
         o.Media.Validate();
         if (o.Relay.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(o.Relay.UserInfo) || !string.IsNullOrEmpty(o.Relay.Query))
             throw new ArgumentException("Relay must be an HTTP(S) URL without credentials or a query.");
@@ -220,6 +239,9 @@ internal sealed record HostOptions
             throw new ArgumentException("Use HTTPS for a remote relay, or explicitly --allow-insecure for a trusted test network.");
         if (o.Id.Length is < 1 or > 128 || o.Id.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
             throw new ArgumentException("Host ID can contain letters, numbers, '-', '_' and '.'.");
+        if (o.Password.Length != 0
+            && (o.Password.Length is < 12 or > 128 || o.Password.Any(char.IsControl)))
+            throw new ArgumentException("Host password must contain 12 to 128 characters and no control characters.");
         return o;
     }
 }
@@ -391,12 +413,30 @@ internal sealed class HostController : IAsyncDisposable
                 await DenyAsync(sid, nonce, "invitation_unavailable");
                 return;
             }
-            if (await HostAccessStore.RequireOwnerApprovalAsync(opaque))
+            var invitation = await HostAccessStore.GetInvitationAsync(opaque, pending.InvitationId);
+            if (invitation is null)
+            {
+                await DenyAsync(sid, nonce, "invitation_unavailable");
+                return;
+            }
+            if (invitation.RequireOwnerApproval)
             {
                 tray?.SetConnectionStatus("Waiting for your connection approval.", connected: true);
-                if (tray is null || !await tray.ConfirmConnectionAsync("an invited browser user", CancellationToken.None))
+                if (tray is null)
                 {
                     await DenyAsync(sid, nonce, "owner_denied");
+                    return;
+                }
+                var approval = await tray.ConfirmConnectionAsync("an invited browser user", CancellationToken.None);
+                if (!approval.Approved)
+                {
+                    await DenyAsync(sid, nonce, "owner_denied");
+                    return;
+                }
+                if (approval.AlwaysAllow
+                    && !await HostAccessStore.MarkInvitationAlwaysAllowedAsync(opaque, pending.InvitationId))
+                {
+                    await DenyAsync(sid, nonce, "invitation_unavailable");
                     return;
                 }
             }

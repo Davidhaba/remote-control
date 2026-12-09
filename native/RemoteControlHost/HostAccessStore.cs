@@ -13,6 +13,7 @@ internal sealed record HostInvitation(
     string RegistrationRecord,
     DateTimeOffset CreatedAtUtc,
     bool OneTime,
+    bool RequireOwnerApproval,
     bool Revoked,
     DateTimeOffset? AcceptedAtUtc,
     DateTimeOffset? ReconnectUntilUtc)
@@ -22,7 +23,7 @@ internal sealed record HostInvitation(
 
 internal static class HostAccessStore
 {
-    private const int StateVersion = 3;
+    private const int StateVersion = 4;
     private const uint UiForbidden = 0x1;
     private static readonly SemaphoreSlim gate = new(1, 1);
     private static readonly string DirectoryPath = Path.Combine(
@@ -41,7 +42,42 @@ internal static class HostAccessStore
         finally { gate.Release(); }
     }
 
-    internal static async Task<HostInvitation> CreateInvitationAsync(OpaqueServerProcess opaque, bool oneTime)
+    internal static async Task ConfigurePasswordAsync(OpaqueServerProcess opaque, string password)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            var (state, _) = await LoadStateAsync(opaque);
+            var fingerprint = PasswordFingerprint(password);
+            if (string.Equals(state.PasswordFingerprint, fingerprint, StringComparison.Ordinal))
+                return;
+
+            var now = DateTimeOffset.UtcNow;
+            var invitations = new List<StoredInvitation>(state.Invitations.Count);
+            foreach (var invitation in state.Invitations)
+            {
+                if (!CanUse(invitation, now))
+                {
+                    invitations.Add(invitation);
+                    continue;
+                }
+                invitations.Add(invitation with
+                {
+                    RegistrationRecord = await CreateRegistrationRecordAsync(
+                        opaque, state.ServerSetup, invitation.Id, invitation.Code, password),
+                });
+            }
+            await SaveStateAsync(state with
+            {
+                Invitations = invitations,
+                PasswordFingerprint = fingerprint,
+            });
+        }
+        finally { gate.Release(); }
+    }
+
+    internal static async Task<HostInvitation> CreateInvitationAsync(
+        OpaqueServerProcess opaque, bool oneTime, bool requireOwnerApproval, string password)
     {
         await gate.WaitAsync();
         try
@@ -49,15 +85,7 @@ internal static class HostAccessStore
             var (state, _) = await LoadStateAsync(opaque);
             var id = RandomToken(16);
             var code = RandomToken(32);
-            var result = await opaque.RequestAsync(new
-            {
-                op = "createInvitation",
-                serverSetup = state.ServerSetup,
-                userIdentifier = id,
-                password = code,
-            });
-            var record = result.GetProperty("registrationRecord").GetString()
-                ?? throw new InvalidDataException("The OPAQUE helper returned no invitation record.");
+            var record = await CreateRegistrationRecordAsync(opaque, state.ServerSetup, id, code, password);
             var invitation = new StoredInvitation
             {
                 Id = id,
@@ -65,9 +93,29 @@ internal static class HostAccessStore
                 RegistrationRecord = record,
                 CreatedAtUtc = DateTimeOffset.UtcNow,
                 OneTime = oneTime,
+                RequireOwnerApproval = requireOwnerApproval,
             };
             await SaveStateAsync(state with { Invitations = [.. state.Invitations, invitation] });
             return ToPublic(invitation);
+        }
+        finally { gate.Release(); }
+    }
+
+    internal static async Task SetInvitationApprovalRequiredAsync(OpaqueServerProcess opaque, string id, bool required)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            var (state, _) = await LoadStateAsync(opaque);
+            var invitation = state.Invitations.FirstOrDefault(item => item.Id == id)
+                ?? throw new KeyNotFoundException("Invitation was not found.");
+            if (!invitation.Revoked && invitation.RequireOwnerApproval != required)
+                await SaveStateAsync(state with
+                {
+                    Invitations = [.. state.Invitations.Select(item => item.Id == id
+                        ? item with { RequireOwnerApproval = required }
+                        : item)]
+                });
         }
         finally { gate.Release(); }
     }
@@ -123,25 +171,23 @@ internal static class HostAccessStore
         if (revoked) InvitationRevoked?.Invoke(id);
     }
 
-    internal static async Task<bool> RequireOwnerApprovalAsync(OpaqueServerProcess opaque)
+    internal static async Task<bool> MarkInvitationAlwaysAllowedAsync(OpaqueServerProcess opaque, string id)
     {
         await gate.WaitAsync();
         try
         {
             var (state, _) = await LoadStateAsync(opaque);
-            return state.RequireOwnerApproval;
-        }
-        finally { gate.Release(); }
-    }
-
-    internal static async Task SetRequireOwnerApprovalAsync(OpaqueServerProcess opaque, bool required)
-    {
-        await gate.WaitAsync();
-        try
-        {
-            var (state, _) = await LoadStateAsync(opaque);
-            if (state.RequireOwnerApproval != required)
-                await SaveStateAsync(state with { RequireOwnerApproval = required });
+            var invitation = state.Invitations.FirstOrDefault(item => item.Id == id);
+            if (invitation is null || invitation.Revoked)
+                return false;
+            if (invitation.RequireOwnerApproval)
+                await SaveStateAsync(state with
+                {
+                    Invitations = [.. state.Invitations.Select(item => item.Id == id
+                        ? item with { RequireOwnerApproval = false }
+                        : item)]
+                });
+            return true;
         }
         finally { gate.Release(); }
     }
@@ -245,7 +291,8 @@ internal static class HostAccessStore
                     ?? throw new InvalidDataException("The saved OPAQUE host identity is empty.");
                 if (state.Version is < 1 or > StateVersion || string.IsNullOrWhiteSpace(state.ServerSetup))
                     throw new InvalidDataException("The saved OPAQUE host identity has an unsupported format.");
-                state = NormalizeState(state);
+                var previousVersion = state.Version;
+                state = NormalizeState(state, previousVersion);
                 var identity = await ValidateAsync(opaque, state.ServerSetup, state.ServerStaticPublicKey);
                 if (state.Version != StateVersion)
                 {
@@ -272,7 +319,7 @@ internal static class HostAccessStore
         return (newState, newIdentity);
     }
 
-    private static StoredState NormalizeState(StoredState state)
+    private static StoredState NormalizeState(StoredState state, int previousVersion)
     {
         if (state.Invitations is null)
             state = state with { Invitations = [] };
@@ -296,6 +343,17 @@ internal static class HostAccessStore
         }
         if (state.ClientOrigin is null)
             state = state with { ClientOrigin = "" };
+        if (previousVersion < 4)
+        {
+            state = state with
+            {
+                Invitations = [.. state.Invitations.Select(invitation => invitation with
+                {
+                    RequireOwnerApproval = state.RequireOwnerApproval,
+                })],
+                PasswordFingerprint = "",
+            };
+        }
         return state;
     }
 
@@ -314,7 +372,28 @@ internal static class HostAccessStore
 
     private static HostInvitation ToPublic(StoredInvitation invitation) =>
         new(invitation.Id, invitation.Code, invitation.RegistrationRecord, invitation.CreatedAtUtc,
-            invitation.OneTime, invitation.Revoked, invitation.AcceptedAtUtc, invitation.ReconnectUntilUtc);
+            invitation.OneTime, invitation.RequireOwnerApproval, invitation.Revoked,
+            invitation.AcceptedAtUtc, invitation.ReconnectUntilUtc);
+
+    internal static string CreateOpaqueCredential(string invitationCode, string password) =>
+        invitationCode + ":" + password;
+
+    private static string PasswordFingerprint(string password) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(password)));
+
+    private static async Task<string> CreateRegistrationRecordAsync(
+        OpaqueServerProcess opaque, string serverSetup, string invitationId, string invitationCode, string password)
+    {
+        var result = await opaque.RequestAsync(new
+        {
+            op = "createInvitation",
+            serverSetup,
+            userIdentifier = invitationId,
+            password = CreateOpaqueCredential(invitationCode, password),
+        });
+        return result.GetProperty("registrationRecord").GetString()
+            ?? throw new InvalidDataException("The OPAQUE helper returned no invitation record.");
+    }
 
     private static async Task<HostAccessIdentity> ValidateAsync(
         OpaqueServerProcess opaque, string setup, string storedPublicKey)
@@ -425,6 +504,7 @@ internal static class HostAccessStore
         public int Version { get; init; }
         public string ServerSetup { get; init; } = "";
         public string ServerStaticPublicKey { get; init; } = "";
+        public string PasswordFingerprint { get; init; } = "";
         public bool RequireOwnerApproval { get; init; } = true;
         public string ClientOrigin { get; init; } = "";
         public List<StoredInvitation> Invitations { get; init; } = [];
@@ -437,6 +517,7 @@ internal static class HostAccessStore
         public string RegistrationRecord { get; init; } = "";
         public DateTimeOffset CreatedAtUtc { get; init; }
         public bool OneTime { get; init; }
+        public bool RequireOwnerApproval { get; init; } = true;
         public bool Revoked { get; init; }
         public DateTimeOffset? AcceptedAtUtc { get; init; }
         public DateTimeOffset? ReconnectUntilUtc { get; init; }
