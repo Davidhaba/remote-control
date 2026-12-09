@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -13,6 +14,7 @@ public sealed class RemoteSession : IAsyncDisposable
     public string SessionId { get; }
     private readonly string hostId;
     private readonly RelayClient relay;
+    private readonly byte[]? sessionKey;
     private readonly RTCPeerConnection peer;
     private readonly InputController input;
     private readonly CancellationTokenSource stop = new();
@@ -44,10 +46,11 @@ public sealed class RemoteSession : IAsyncDisposable
 
     public RemoteSession(string hostId, string browserSid, string sessionId, RelayClient relay,
         List<RTCIceServer> iceServers, MediaOptions options, bool audioEnabled, Action<string> log,
-        Func<RemoteSession, string, Task> end)
+        Func<RemoteSession, string, Task> end, byte[]? sessionKey = null)
     {
         this.hostId = hostId; BrowserSid = browserSid; SessionId = sessionId;
         this.relay = relay; this.options = options; this.audioEnabled = audioEnabled;
+        this.sessionKey = sessionKey?.ToArray();
         this.log = log; this.end = end; ceilingBitrate = options.BitrateKbps;
         testDropEvery = options.TestDropEvery;
         input = new InputController(options.TestSource, options.OutputIndex);
@@ -81,7 +84,7 @@ public sealed class RemoteSession : IAsyncDisposable
         _ = CheckConnectionDeadlineAsync();
     }
 
-    public async Task OfferAsync(JsonElement offer)
+    public async Task OfferAsync(JsonElement offer, string authenticationTag = "")
     {
         await negotiation.WaitAsync(stop.Token);
         try
@@ -91,6 +94,8 @@ public sealed class RemoteSession : IAsyncDisposable
             var sdp = offer.Text("sdp");
             if (offer.Text("type") != "offer" || sdp.Length is < 20 or > 200000)
                 throw new InvalidDataException("Invalid WebRTC offer.");
+            if (sessionKey is not null && !VerifyAuthenticationTag("offer", sdp, authenticationTag))
+                throw new CryptographicException("The WebRTC offer did not authenticate.");
             var result = peer.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.offer, sdp = sdp });
             log("Remote description: " + result);
             if (result != SetDescriptionResultEnum.OK) throw new InvalidOperationException("WebRTC offer rejected: " + result);
@@ -111,7 +116,8 @@ public sealed class RemoteSession : IAsyncDisposable
             await peer.setLocalDescription(answer);
             log("Local WebRTC answer created; sending to browser.");
             await relay.EmitAsync("webrtc_answer", new { browser_sid = BrowserSid, host_id = hostId, session_id = SessionId,
-                answer = new { type = "answer", sdp = answer.sdp } });
+                answer = new { type = "answer", sdp = answer.sdp },
+                auth_tag = sessionKey is null ? null : CreateAuthenticationTag("answer", answer.sdp) });
         }
         finally { negotiation.Release(); }
     }
@@ -284,7 +290,7 @@ public sealed class RemoteSession : IAsyncDisposable
         catch (Exception ex)
         {
             log("Media error: " + ex.Message);
-            Send(new { type = "error", message = "Cannot start screen capture. See the host console." });
+            Send(new { type = "error", message = "Cannot start screen capture. Check the host log files." });
             _ = EndAsync("capture_failed");
         }
         finally
@@ -366,5 +372,38 @@ public sealed class RemoteSession : IAsyncDisposable
         stop.Cancel(); changes.Writer.TryComplete(); input.ReleaseAll();
         await worker;
         peer.Close("Session ended"); peer.Dispose(); input.Dispose();
+        if (sessionKey is not null) CryptographicOperations.ZeroMemory(sessionKey);
+    }
+
+    private string CreateAuthenticationTag(string type, string sdp)
+    {
+        var message = Encoding.UTF8.GetBytes($"remote-control/sdp/v1|{type}|{SessionId}|{sdp}");
+        try
+        {
+            var tag = HMACSHA256.HashData(sessionKey!, message);
+            return Convert.ToBase64String(tag).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
+        finally { CryptographicOperations.ZeroMemory(message); }
+    }
+
+    private bool VerifyAuthenticationTag(string type, string sdp, string authenticationTag)
+    {
+        if (authenticationTag.Length is < 40 or > 64) return false;
+        byte[] actual;
+        try
+        {
+            var encoded = authenticationTag.Replace('-', '+').Replace('_', '/');
+            encoded += new string('=', (4 - encoded.Length % 4) % 4);
+            actual = Convert.FromBase64String(encoded);
+        }
+        catch (FormatException) { return false; }
+        var expected = Convert.FromBase64String(CreateAuthenticationTag(type, sdp)
+            .Replace('-', '+').Replace('_', '/').PadRight(44, '='));
+        try { return CryptographicOperations.FixedTimeEquals(actual, expected); }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(actual);
+            CryptographicOperations.ZeroMemory(expected);
+        }
     }
 }

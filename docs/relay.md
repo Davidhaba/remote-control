@@ -1,6 +1,6 @@
 # Relay deployment and protocol
 
-The relay serves the browser page, discovers online hosts, verifies which sockets belong to a session, and exchanges SDP/ICE. Screen video, audio, and keyboard/mouse data go directly between browser and host over WebRTC. If NAT/firewalls prevent a direct connection, a TURN server from the ICE configuration carries encrypted WebRTC traffic. The HTTP relay is not a video transport.
+The relay serves the browser page, keeps host registrations private, and forwards invitation-authentication and WebRTC signaling messages. Screen video, audio, and keyboard/mouse data go directly between browser and host over WebRTC. If NAT/firewalls prevent a direct connection, a TURN server from the ICE configuration carries encrypted WebRTC traffic. The HTTP relay is not a video transport.
 
 ## Local launch
 
@@ -20,7 +20,9 @@ $env:PORT = '5000'
 .\.venv\Scripts\python.exe web_server.py
 ```
 
-Allow the chosen port in your firewall only for the intended network. Use HTTPS for Internet access; the session password is submitted to the relay and forwarded to the host, so the relay operator and TLS endpoint must be trusted. Passwords are not stored in relay session state or logged by this application.
+Allow the chosen port in your firewall only for the intended network. Use HTTPS for Internet access. The relay forwards OPAQUE challenge/proof messages and signaling, but invitation codes are not sent to it. Hosts are not enumerated by a public discovery endpoint.
+
+The host invitation manager permits HTTP origins only for loopback addresses such as `127.0.0.1` or `localhost`. Use HTTPS for a client page reached through a LAN address: the invitation is a bearer credential, and an unencrypted HTTP page can be intercepted or replaced.
 
 ## Production process
 
@@ -46,7 +48,7 @@ python -m pip install -r requirements_web_server.txt
 RTC_ASYNC_MODE=threading gunicorn --worker-class gthread --workers 1 --threads 100 --bind 0.0.0.0:5000 --timeout 120 web_server:app
 ```
 
-Use your platform's assigned port instead of `5000` when applicable. On Render, `python web_server.py` reads the assigned `PORT`; keep one instance. Do not use `--preload` or add workers/replicas: discovery, ownership, pending authentication, and routing are held in this process's memory. Scaling requires a coordinated state/routing design; adding a Socket.IO message queue alone does not replace these dictionaries. A process restart ends current sessions; both peers must reconnect. Direct threading startup uses Flask's development server and is not intended for production.
+Use your platform's assigned port instead of `5000` when applicable. On Render, `python web_server.py` reads the assigned `PORT`; keep one instance. Do not use `--preload` or add workers/replicas: host registration, browser ownership, pending authentication, and routing are held in this process's memory. Scaling requires a coordinated state/routing design; adding a Socket.IO message queue alone does not replace these dictionaries. A process restart ends current sessions; both peers must reconnect. Direct threading startup uses Flask's development server and is not intended for production.
 
 Forward WebSocket upgrade headers and disable proxy buffering for `/socket.io/`. Give that route a read timeout longer than 45 seconds. Example nginx location inside an existing HTTPS server:
 
@@ -69,6 +71,18 @@ Set `RTC_TRUST_PROXY=1` only behind exactly one trusted proxy which overwrites t
 
 The page, HTTP APIs, and browser Socket.IO endpoint must share one origin. The relay uses same-origin Socket.IO protection, JSON-only POSTs, origin checks, and signed HttpOnly/SameSite=Strict cookies. Wildcard browser CORS is intentionally not enabled.
 
+### Independent static client origin
+
+The browser client can be built as a static site hosted separately from the relay:
+
+```powershell
+python tools/build_client.py --relay https://relay.example.com --output .build/client
+```
+
+Publish the contents of `.build/client` at a dedicated HTTPS origin controlled by the client publisher, then set `RTC_CLIENT_ORIGIN` on the relay to that exact origin (scheme and host, with an optional port; no path or query). When configured, `/` redirects to the static client. The relay adds CORS permission only for its configured origins and supports browser ownership via an ephemeral per-page token, so cross-origin requests do not depend on third-party cookies. The token associates API calls with their Socket.IO connection; it is not host authorization.
+
+Use this deployment when the relay operator must not control the browser code. The invitation includes the host's pinned public key; the browser verifies it before completing OPAQUE authentication. The peers authenticate SDP descriptions with the OPAQUE session key so a relay cannot silently substitute WebRTC fingerprints. The static client origin and its publishing account remain trusted. A relay can still deny service, and an invitation link/code is a bearer credential: share it privately and revoke it if exposed.
+
 ### Public origin behind HTTPS proxies
 
 Set `RTC_PUBLIC_ORIGIN=https://relay.example.com` to the exact public website origin (no path or query) when HTTPS terminates at a reverse proxy. Both HTTP API and Socket.IO origin checks use this configured value, even if the backend receives HTTP. On Render, the default is automatically taken from `RENDER_EXTERNAL_URL` when `RENDER=true`; a custom domain can override it with `RTC_PUBLIC_ORIGIN`. These are [Render-provided environment variables](https://render.com/docs/environment-variables).
@@ -77,7 +91,7 @@ Without a configured public origin, HTTP API checks compare against the request 
 
 ## ICE / TURN configuration
 
-`GET /api/rtc-config` returns the browser-compatible object `{"iceServers":[...]}` with `Cache-Control: no-store`. The relay also includes that object as `rtc_config` in every host `request_session`. Both peers receive the same configuration. The default list in `web_server.py` contains seven Google and Metered URLs, with static Metered credentials on each TURN entry:
+`GET /api/rtc-config` returns the browser-compatible object `{"iceServers":[...]}` with `Cache-Control: no-store`. The relay includes this object as `rtc_config` in each `opaque_login_start` message to a host. Both peers receive the same configuration. The default list in `web_server.py` contains seven Google and Metered URLs, with static Metered credentials on each TURN entry:
 
 - `stun:stun.l.google.com:19302`
 - `stun:stun1.l.google.com:19302`
@@ -108,22 +122,40 @@ Hosts connect to `/socket.io/?EIO=4&transport=websocket` using Socket.IO protoco
 {"host_id":"office-pc","name":"Office PC","hostname":"office-pc","registration_token":"optional deployment token"}
 ```
 
-`register_host` acknowledges with `{"status":"registered","host_id":"office-pc"}` or `{"error":"..."}`. A socket can own only one host ID. An online host ID cannot be replaced by another socket. Set `RTC_HOST_REGISTRATION_TOKEN` to require the `registration_token` field and restrict host registrations. This optional shared token is distinct from the password used to authorize a remote-control session. Host identity is not permanently reserved after disconnect; choose trusted hosts and deployment access controls accordingly.
-
-The discovery endpoint intentionally lists online host IDs/names publicly to users of the relay. Disconnected hosts are removed immediately, and their pending/active sessions are ended immediately. There is no misleading minute-long online grace period.
+`register_host` acknowledges with `{"status":"registered","host_id":"office-pc"}` or `{"error":"..."}`. A socket can own only one host ID. An online host ID cannot be replaced by another socket. Set `RTC_HOST_REGISTRATION_TOKEN` to require the `registration_token` field and restrict host registrations. This token controls host registration; invitations independently authorize remote sessions. Host identity is not permanently reserved after disconnect. Host IDs and names are not returned by a public listing endpoint.
 
 ## Session protocol
 
-1. The browser loads `/`, establishing its signed ownership cookie, and opens Socket.IO with that same cookie.
-2. It POSTs `/api/connect` with `{host_id,socket_id,password}`. The relay verifies that the caller owns the live browser socket, limits connection attempts to 12 per minute per client-address/host pair, and rejects overlapping sessions for the same socket.
-3. The relay generates an unpredictable `session_id` and sends `request_session` to the selected host with `{browser_sid,host_id,session_id,password,rtc_config}`. The host must verify the password before replying.
-4. The host sends `session_ready` or `session_denied`, echoing `{browser_sid,host_id,session_id}`. Only that host socket can authorize the request. Successful HTTP responses and the browser `session_ready` event include the same envelope. The browser stores this nonce before creating its offer.
-5. Every `webrtc_offer`, `webrtc_answer`, `webrtc_candidate`, and `session_ended` message must include that envelope. Offers carry `offer:{type:"offer",sdp:"..."}`; answers carry `answer:{type:"answer",sdp:"..."}`; ICE messages carry a standard `candidate` object (or `null` for end-of-candidates). Browser-to-host offers and host-to-browser answers only route after authorization. ICE direction derives from the actual sender; payload `target` never grants routing permission.
-6. POST `/api/disconnect` with `{socket_id,session_id}` to end a session. The nonce is optional for older HTTP callers, but including it prevents delayed requests from cancelling a replacement session. Closing either socket releases the session and notifies its peer. Pending HTTP calls are woken immediately on denial/disconnect and otherwise time out after 15 seconds.
+1. The browser loads the page and opens Socket.IO. Its signed ownership cookie (or the cross-origin client token) binds HTTP requests to that live browser socket.
+2. The browser POSTs `/api/opaque/start` with `{host_id,invitation_id,socket_id,start_login_request}`. The relay rate-limits attempts and forwards the OPAQUE request to that host with an unpredictable `session_id` and `rtc_config`. The relay does not receive the invitation code.
+3. The host checks that the invitation is active and starts OPAQUE authentication. It returns `opaque_login_response` to the relay, which returns the login response and session envelope to the browser. The browser compares the host public key with the key pinned in the invitation before continuing.
+4. The browser POSTs `/api/opaque/finish` with `{socket_id,session_id,finish_login_request}`. The host verifies the OPAQUE proof, checks the invitation again, and (by default) asks the owner to approve each connection. The host then sends `session_ready`; only that host socket can authorize the request.
+5. Once authorized, the browser creates its offer and each peer authenticates SDP with the OPAQUE-derived session key. The relay checks for a well-formed authentication tag and routes offers, answers, and ICE only between the authorized peer sockets. The peers verify SDP authentication; this prevents an untrusted relay from silently substituting DTLS fingerprints. Session messages carry the `{browser_sid,host_id,session_id}` envelope.
+6. POST `/api/disconnect` with `{socket_id,session_id}` to end a session. Closing either socket releases the session and notifies its peer. Pending authentication calls are woken on denial/disconnect or time out after 40 seconds.
+
+An invitation link or code contains a random high-entropy secret and the host's pinned public key. It is valid for first acceptance for 24 hours from creation, unless revoked earlier. Reusable invitations remain active until revoked. A one-time invitation permits reconnection for five minutes after the session disconnects; after that, create a new invitation. Owner approval is enabled by default and applies to every connection until changed on the host. Revoking an invitation blocks future logins and ends any active session authorized by that invitation.
 
 Signals with missing/wrong nonces, wrong peer sockets, conflicting host IDs, or expired sessions are rejected. Session descriptions are capped at 96 KiB, ICE candidate strings at 8 KiB, and Socket.IO messages at 128 KiB. Each connection allows eight offers and 256 candidates per peer per negotiation. These limits apply to signaling only; WebRTC media and control never pass through this queue.
 
 Legacy Python hosts do not implement the session nonce required by this protocol. Use compatible versions of the native host, browser client, and relay.
+
+## Optional cloud accounts
+
+The browser can create or sign in to an account and save encrypted invitations in SQLite:
+
+- `POST /api/account/register` creates an account from an email, PBKDF2 password verifier, and client KDF salt.
+- `GET /api/account/kdf-salt?email=...` returns the account salt needed for sign-in derivation.
+- `POST /api/account/login` creates a 30-day bearer session.
+- `GET /api/account/me` validates the bearer session or same-origin Flask cookie.
+- `GET /api/account/invitations`, `PUT /api/account/invitations`, and `DELETE /api/account/invitations/<id>` manage encrypted saved PCs.
+- `POST /api/account/sessions/revoke` revokes every other account bearer session while keeping the current browser session.
+- `DELETE /api/account` deletes the account and all saved PCs after password-verifier confirmation.
+
+Account registration and login attempts are limited to 12 attempts per email/address pair in 15 minutes. The SQLite database stores session token hashes, never bearer tokens.
+
+The browser derives separate verifier and AES-GCM keys with PBKDF2-SHA256 (310,000 iterations). It encrypts the invitation token before `PUT`; the relay stores ciphertext and nonce but never the plaintext invitation or browser-derived AES key. Account passwords are not sent to the relay.
+
+Set `RTC_ACCOUNT_DB` to a writable persistent SQLite path. The default is `remote-control-accounts.sqlite3` beside `web_server.py`. Production deployments need HTTPS, persistent storage, database backups, and one process/replica. Bearer sessions expire after 30 days. A relay process restart does not invalidate SQLite account sessions, unlike the ephemeral browser-owner cookie.
 
 ## Download and checks
 
@@ -135,7 +167,7 @@ Downloads use HTTP 302 redirects to GitHub Releases; the relay does not store or
 | `/download/RemoteControlCertificate.crt` | `Davidhaba/remote-control`, tag `certificate`, asset `RemoteControlCertificate.crt` |
 | `/download/RemoteControlHost.exe` | Compatibility redirect to the ZIP endpoint |
 
-The tag named `latest` is intentional; it is different from GitHub's `/releases/latest/download/` alias, which could pick a certificate-only release. Publish the ZIP with its stable asset name; the EXE **inside** it includes the version/build number. Publish the public CRT matching the EXE's signing certificate under the `certificate` tag. Both tags/assets must exist in a public repository for unauthenticated downloads. This build does not upload assets automatically.
+The tag named `latest` is intentional; it is different from GitHub's `/releases/latest/download/` alias, which could pick a certificate-only release. Publish the ZIP with its stable asset name. A combined archive contains `RemoteControlHost_win64.exe` in its main folder and `x86/RemoteControlHost_win32.exe`, each with its matching FFmpeg. Both EXEs share the version/build number and signing certificate. Publish the matching public CRT under the `certificate` tag. Both tags/assets must exist in a public repository for unauthenticated downloads. This build does not upload assets automatically.
 
 Override destinations with `RTC_HOST_DOWNLOAD_URL` and `RTC_CERTIFICATE_DOWNLOAD_URL` (absolute HTTPS URLs). The website's **How to start** dialog links to both relay download routes. Certificate installation is optional; a self-signed certificate does not guarantee SmartScreen or antivirus approval.
 
@@ -144,5 +176,19 @@ Run the relay's authorization, routing, rate-limit, timeout, lifecycle, ICE, and
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p test_relay.py -v
 ```
+
+The OPAQUE interoperability test checks that the pinned browser client and native helper can
+authenticate a host-created invitation and agree on a session key. It requires Rust with the
+`x86_64-pc-windows-msvc` target and an installed Chrome or Edge browser:
+
+```powershell
+cargo build --manifest-path native\OpaqueServer\Cargo.toml --target x86_64-pc-windows-msvc
+python tests\test_opaque_interop.py
+```
+
+The end-to-end test additionally exercises a real Chromium, relay, and native host connection, including
+video, control-channel input acknowledgement, and reconnect with the same one-time invitation. It requires
+the Windows native build, the x64 OPAQUE helper (the test copies it beside the host), and Chrome/Chromium.
+Keep the relay and client assets on compatible versions.
 
 Threaded deployment follows the [Flask-SocketIO deployment documentation](https://flask-socketio.readthedocs.io/en/latest/deployment.html). Dependency release information: [Flask](https://pypi.org/project/Flask/), [Flask-SocketIO](https://pypi.org/project/Flask-SocketIO/), [simple-websocket](https://pypi.org/project/simple-websocket/), [Gunicorn](https://pypi.org/project/gunicorn/).

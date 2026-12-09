@@ -5,7 +5,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace RemoteControlHost;
 
-// Closing the host console also terminates capture, even when .NET cannot run finally blocks.
+// Closing the host process also terminates capture, even when .NET cannot run finally blocks.
 internal sealed class ChildProcessJob : IDisposable
 {
     private readonly SafeFileHandle handle;

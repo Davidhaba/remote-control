@@ -16,6 +16,14 @@ The browser attaches audio to a separate audio element. The video element remain
 
 The browser requests a short playout buffer where supported, but displays the actual decoder FPS, received bitrate, RTT, packet loss and jitter-buffer delay. RTT is network round-trip time; it is not input-to-photon latency. Frame rate targets do not guarantee achieved frame rate. GPU capability, driver, display size, CPU, network route and browser all affect results. TURN must be configured for networks that cannot connect directly.
 
+## Host process and diagnostics
+
+The host is built as a Windows GUI executable and never allocates or attaches a console. Its dashboard is shown by default; `--debug` enables detailed file logging. This mode does not create a Windows service or a startup entry.
+
+Unless `--no-tray` is specified, a dedicated STA thread runs the dashboard and Windows Forms notification icon. The dashboard shows relay status, host ID, relay URL, approval state, and invitation/log/exit actions; the tray menu can reopen the dashboard and manage approval. Closing the dashboard hides it rather than stopping the host. Cancellation follows the host's normal session disposal path, closing media capture and releasing remote inputs before the tray thread exits.
+
+Normal logging covers startup, session lifecycle, and failures. `--debug` adds encoder probing, signaling event names, ICE progress, and exception details. File writes use a bounded asynchronous queue in `%LOCALAPPDATA%\Temp\RemoteControlHost\logs`; rotation limits each active log file to approximately 5 MB and retains up to five parts per run. Older files are pruned at startup. Signaling payloads, SDP, passwords, and remote input content are not diagnostic log fields.
+
 ## Validation
 
 `tests/test_relay.py` exercises authorization, sender ownership, nonces, signaling, timeout/disconnect, rate limiting and TURN credentials. `tests/test_frontend.py` runs JavaScript behavior checks in an isolated Chromium profile. `native/RemoteControlHost.MediaTests` checks variable RTP headers, malformed packets, PCM bounds, Opus round trips and real FFmpeg/Windows audio smoke tests.

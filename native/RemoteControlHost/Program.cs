@@ -1,6 +1,6 @@
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
+using System.Windows.Forms;
 using SIPSorcery.Net;
 
 namespace RemoteControlHost;
@@ -10,94 +10,126 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         using var stop = new CancellationTokenSource();
-        using var console = new HostConsole(stop.Cancel);
         HostTray? tray = null;
+        var showStartupError = !args.Contains("--no-tray")
+            && !args.Contains("--test-create-invitation");
         try
         {
             HostLog.Start(args.Contains("--debug"));
             var options = HostOptions.Parse(args);
             HostLog.DebugEnabled = options.Debug;
-            if (!options.NoConsole) console.Show();
-            if (options.Help) { HostLog.Info(HostOptions.Usage); return 0; }
+            if (options.Help)
+            {
+                if (options.NoTray)
+                    Console.WriteLine(HostOptions.Usage);
+                else
+                    MessageBox.Show(HostOptions.Usage, "Remote Control Host", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 0;
+            }
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("The host requires Windows 10 or later.");
             InputController.SetProcessDpiAwarenessContext(-4);
             if (options.Diagnose)
             {
                 var results = await VideoPipeline.DiagnoseAsync(options.Media, HostLog.Info, stop.Token);
                 foreach (var result in results) HostLog.Info($"{(result.Available ? "PASS" : "FAIL")} {result.Encoder}/{result.Capture}: {result.Detail}");
-                return results.Any(x => x.Available) ? 0 : 2;
+                var anyAvailable = results.Any(x => x.Available);
+                var report = string.Join(Environment.NewLine, results.Select(result =>
+                    $"{(result.Available ? "PASS" : "FAIL")} {result.Encoder}/{result.Capture}: {result.Detail}"));
+                if (options.NoTray)
+                    Console.WriteLine(report);
+                else
+                    MessageBox.Show(report, "Capture diagnostics", MessageBoxButtons.OK,
+                        anyAvailable ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                return anyAvailable ? 0 : 2;
             }
-            if (!options.NoConsole && !args.Contains("--relay") && Environment.GetEnvironmentVariable("RELAY_URL") is null && !Console.IsInputRedirected)
+            if (options.TestCreateInvitation)
             {
-                Console.Write($"Relay URL [{HostOptions.DefaultRelay}]: ");
-                var relayUrl = Console.ReadLine();
-                if (!string.IsNullOrWhiteSpace(relayUrl)) options = HostOptions.Parse([.. args, "--relay", relayUrl.Trim()]);
+                await using var testHelper = OpaqueServerProcess.Start();
+                var testIdentity = await HostAccessStore.LoadOrCreateAsync(testHelper);
+                var testInvitation = await HostAccessStore.CreateInvitationAsync(testHelper, oneTime: true);
+                Console.WriteLine(HostInvitationForm.BuildToken(options, testIdentity, testInvitation));
+                return 0;
             }
-            if (options.NoConsole && options.Password is null)
-                throw new ArgumentException("--no-console requires --password, --password-env NAME, or RC_PASSWORD. See the log file for startup errors.");
-            var password = options.Password ?? ReadPassword();
-            HostLog.ProtectPassword(password);
-            if (password.Length < 8) throw new ArgumentException("Use a password of at least 8 characters.");
-            var passwordHash = SHA256.HashData(Encoding.UTF8.GetBytes(password));
-            password = string.Empty;
+            if (options.OpaqueInfo)
+            {
+                await using var identityHelper = OpaqueServerProcess.Start();
+                var storedIdentity = await HostAccessStore.LoadOrCreateAsync(identityHelper);
+                HostLog.Info($"OPAQUE host identity fingerprint: {storedIdentity.Fingerprint}");
+                if (options.NoTray)
+                    Console.WriteLine(storedIdentity.Fingerprint);
+                else
+                    MessageBox.Show(storedIdentity.Fingerprint, "OPAQUE host identity fingerprint",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 0;
+            }
+            await using var opaque = OpaqueServerProcess.Start();
+            var identity = await HostAccessStore.LoadOrCreateAsync(opaque);
+            if (options.RequireOwnerApproval is { } requireApproval)
+                await HostAccessStore.SetRequireOwnerApprovalAsync(opaque, requireApproval);
+            HostLog.Debug($"OPAQUE host identity fingerprint: {identity.Fingerprint}");
             var version = typeof(Program).Assembly.GetName().Version;
             HostLog.Info($"Remote Control Host {version}; host: {options.Id}; relay: {options.Relay}");
             HostLog.Info($"Logs: {HostLog.FilePath}");
             HostLog.Debug($"PID: {Environment.ProcessId}; OS: {Environment.OSVersion}; runtime: {Environment.Version}; encoder: {options.Media.Encoder}; FPS: {options.Media.Fps}; bitrate: {options.Media.BitrateKbps}; audio: {options.Audio}");
             if (options.Media.TestSource) HostLog.Info("TEST MODE: synthetic video; Windows input injection is disabled.");
-            if (!options.NoTray) tray = new HostTray(console, stop.Cancel);
+            if (!options.NoTray)
+            {
+                var approvalRequired = await HostAccessStore.RequireOwnerApprovalAsync(opaque);
+                tray = new HostTray(stop.Cancel, opaque, options, identity, approvalRequired);
+                tray.SetConnectionStatus("Connecting to relay…", connected: false);
+            }
             var delay = 1;
             while (!stop.IsCancellationRequested)
             {
                 await using var relay = new RelayClient();
-                await using var host = new HostController(options, passwordHash, relay);
+                await using var host = new HostController(options, relay, opaque, tray);
                 relay.Connected += async () => {
-                    await relay.EmitAsync("register_host", new { host_id = options.Id, name = Environment.MachineName,
-                        hostname = Environment.MachineName, address = options.Id, protocol = 2,
+                await relay.EmitAsync("register_host", new { host_id = options.Id, protocol = 3,
                         registration_token = Environment.GetEnvironmentVariable("RTC_HOST_REGISTRATION_TOKEN") });
-                    HostLog.Info("Relay connected. Waiting for an authenticated browser."); delay = 1;
+                HostLog.Info("Relay connected. Waiting for an authenticated browser.");
+                tray?.SetConnectionStatus("Connected to relay; waiting for an invitation.", connected: true);
+                delay = 1;
                 };
                 relay.Message += host.OnMessageAsync;
                 try { await relay.RunAsync(options.Relay, stop.Token); }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
-                catch (Exception ex) { HostLog.Error("Relay connection lost", ex); }
+                catch (Exception ex)
+                {
+                HostLog.Error("Relay connection lost", ex);
+                tray?.SetConnectionStatus("Relay connection lost; reconnecting.", connected: false);
+                }
                 await host.DisposeAsync();
                 if (!stop.IsCancellationRequested)
                 {
+                tray?.SetConnectionStatus($"Disconnected; reconnecting in {delay}s.", connected: false);
                     Log($"Reconnecting in {delay} s…");
                     try { await Task.Delay(TimeSpan.FromSeconds(delay), stop.Token); }
                     catch (OperationCanceledException) { break; }
                     delay = Math.Min(30, delay * 2);
                 }
             }
-            CryptographicOperations.ZeroMemory(passwordHash);
             HostLog.Info("Host stopped. Remote input released.");
+            tray?.SetConnectionStatus("Host stopped.", connected: false);
             return 0;
         }
         catch (OperationCanceledException) { return 0; }
         catch (Exception ex)
         {
-            if (!args.Contains("--no-console")) { try { console.Show(); } catch { } }
             HostLog.Error("Host error", ex);
+            if (showStartupError)
+            {
+                var logLocation = string.IsNullOrEmpty(HostLog.FilePath)
+                    ? "The log file could not be created."
+                    : $"Logs: {HostLog.FilePath}";
+                MessageBox.Show(
+                    $"The host could not start.{Environment.NewLine}{Environment.NewLine}{ex.Message}{Environment.NewLine}{Environment.NewLine}{logLocation}",
+                    "Remote Control Host", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
             return 1;
         }
         finally { tray?.Dispose(); await HostLog.StopAsync(); }
     }
 
-    private static string ReadPassword()
-    {
-        if (Console.IsInputRedirected)
-            throw new ArgumentException("Set RC_PASSWORD (or --password-env NAME) for unattended launch.");
-        Console.Write("Connection password (at least 8 characters): ");
-        var password = new StringBuilder();
-        while (true)
-        {
-            var key = Console.ReadKey(true);
-            if (key.Key == ConsoleKey.Enter) { Console.WriteLine(); return password.ToString(); }
-            if (key.Key == ConsoleKey.Backspace) { if (password.Length > 0) password.Length--; }
-            else if (!char.IsControl(key.KeyChar) && password.Length < 256) password.Append(key.KeyChar);
-        }
-    }
     internal static void Log(string message)
     {
         // Encoder probing and routine transport changes are diagnostic details;
@@ -116,31 +148,33 @@ internal sealed record HostOptions
     public const string DefaultRelay = "https://remote-control-ee7w.onrender.com";
     public Uri Relay { get; init; } = new(DefaultRelay);
     public string Id { get; init; } = Environment.MachineName.ToLowerInvariant();
-    public string? Password { get; init; }
     public MediaOptions Media { get; init; } = new();
     public bool Audio { get; init; } = true;
     public bool Diagnose { get; init; }
+    public bool OpaqueInfo { get; init; }
+    public bool TestCreateInvitation { get; init; }
     public bool Help { get; init; }
     public bool Debug { get; init; }
-    public bool NoConsole { get; init; }
     public bool NoTray { get; init; }
+    public bool? RequireOwnerApproval { get; init; }
     public const string Usage = """
         RemoteControlHost_win64.exe [options] (64-bit Windows)
         RemoteControlHost_win32.exe [options] (32-bit Windows, x86 folder)
           --relay URL         Relay URL (default RELAY_URL or https://remote-control-ee7w.onrender.com)
           --id ID             Stable host ID (default computer name)
-          --password-env NAME Read password from an environment variable (default RC_PASSWORD)
-          --password VALUE    Password argument (prefer prompt or environment variable)
-          --debug             Detailed diagnostic console and file logging
-          --no-console        Start without a console; password must be supplied
-          --no-tray           Do not show the Windows tray icon
+          --debug             Detailed diagnostic file logging
+          --no-tray           Do not show the host window or tray icon
+          --require-owner-approval Require approval before every new connection (default)
+          --no-owner-approval Disable per-connection approval (use only on trusted hosts)
           --encoder NAME      auto, nvenc, qsv, amf, mf, software (default auto)
           --ffmpeg PATH       ffmpeg.exe (default alongside host, then PATH)
           --fps 15|30|60      Initial capture frame rate (default 60)
           --bitrate KBPS      Initial bitrate, 500..50000 (default 8000)
           --no-audio          Disable Windows system audio
           --audio             Enable audio, including with --test-source
-          --diagnose          Test actual capture/encoders locally and exit
+          --diagnose          Test actual capture/encoders locally and show results
+          --opaque-info       Create or verify the local OPAQUE host identity and show its fingerprint
+          --test-create-invitation Create a test-only invitation code on stdout, then exit
           --test-source       Synthetic screen, no injected input (testing only)
           --allow-insecure    Allow an HTTP relay outside loopback
           --help              Show this help
@@ -152,17 +186,20 @@ internal sealed record HostOptions
     {
         var ffmpeg = Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe");
         var o = new HostOptions { Relay = new Uri(Environment.GetEnvironmentVariable("RELAY_URL") ?? DefaultRelay),
-            Password = Environment.GetEnvironmentVariable("RC_PASSWORD"), Media = new MediaOptions { FfmpegPath = File.Exists(ffmpeg) ? ffmpeg : "ffmpeg" } };
+            Media = new MediaOptions { FfmpegPath = File.Exists(ffmpeg) ? ffmpeg : "ffmpeg" } };
         var insecure = false;
         for (var i = 0; i < args.Length; i++)
         {
             string Value() => ++i < args.Length ? args[i] : throw new ArgumentException("Missing value for " + args[i - 1]);
             o = args[i] switch {
                 "--help" or "-h" => o with { Help = true }, "--relay" => o with { Relay = new Uri(Value()) },
-                "--debug" => o with { Debug = true }, "--no-console" => o with { NoConsole = true },
+                "--debug" => o with { Debug = true },
+                "--opaque-info" => o with { OpaqueInfo = true },
+                "--test-create-invitation" => o with { TestCreateInvitation = true },
                 "--no-tray" => o with { NoTray = true },
-                "--id" => o with { Id = Value() }, "--password" => o with { Password = Value() },
-                "--password-env" => o with { Password = Environment.GetEnvironmentVariable(Value()) ?? throw new ArgumentException("Password environment variable is not set.") },
+                "--id" => o with { Id = Value() },
+                "--require-owner-approval" => o with { RequireOwnerApproval = true },
+                "--no-owner-approval" => o with { RequireOwnerApproval = false },
                 "--encoder" => o with { Media = o.Media with { Encoder = Value() } },
                 "--ffmpeg" => o with { Media = o.Media with { FfmpegPath = Value() } },
                 "--fps" => o with { Media = o.Media with { Fps = int.Parse(Value()) } },
@@ -190,60 +227,238 @@ internal sealed record HostOptions
 internal sealed class HostController : IAsyncDisposable
 {
     private readonly HostOptions options;
-    private readonly byte[] passwordHash;
     private readonly RelayClient relay;
+    private readonly OpaqueServerProcess opaque;
+    private readonly HostTray? tray;
     private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly Dictionary<string, PendingOpaqueLogin> pendingLogins = new(StringComparer.Ordinal);
+    private readonly Queue<long> opaqueAttempts = new();
     private volatile RemoteSession? session;
-    private readonly Queue<long> failures = new();
+    private string? sessionInvitationId;
     private bool disposed;
-    public HostController(HostOptions options, byte[] passwordHash, RelayClient relay)
-    { this.options = options; this.passwordHash = passwordHash; this.relay = relay; }
+    public HostController(HostOptions options, RelayClient relay,
+        OpaqueServerProcess opaque, HostTray? tray)
+    {
+        this.options = options;
+        this.relay = relay;
+        this.opaque = opaque;
+        this.tray = tray;
+        HostAccessStore.InvitationRevoked += OnInvitationRevoked;
+    }
+
+    private void OnInvitationRevoked(string invitationId)
+    {
+        var current = session;
+        if (sessionInvitationId == invitationId && current is not null)
+            _ = EndAsync(current, "invitation_revoked");
+    }
 
     public async Task OnMessageAsync(string name, JsonElement data)
     {
-        Program.Log("Relay event: " + name); // Never log payloads, passwords or SDP.
+        Program.Log("Relay event: " + name); // Never log payloads, invitation secrets or SDP.
         if (data.ValueKind != JsonValueKind.Object || disposed) return;
-        if (name == "request_session") { await RequestAsync(data); return; }
+        if (name == "opaque_login_start") { await StartOpaqueLoginAsync(data); return; }
+        if (name == "opaque_login_finish") { await FinishOpaqueLoginAsync(data); return; }
+        if (name == "session_ended")
+        {
+            var pendingId = data.Text("session_id");
+            await gate.WaitAsync();
+            try
+            {
+                if (pendingLogins.TryGetValue(pendingId, out var pending)
+                    && pending.BrowserSid == data.Text("browser_sid"))
+                    pendingLogins.Remove(pendingId);
+            }
+            finally { gate.Release(); }
+        }
         var current = session;
         if (current is null || data.Text("browser_sid") != current.BrowserSid || data.Text("session_id") != current.SessionId) return;
         if (name == "webrtc_offer" && data.TryGetProperty("offer", out var offer))
-            _ = AcceptOfferAsync(current, offer.Clone());
+            _ = AcceptOfferAsync(current, offer.Clone(), data.Text("auth_tag"));
         else if (name == "webrtc_candidate" && data.TryGetProperty("candidate", out var candidate)) current.AddCandidate(candidate);
         else if (name == "session_ended") await EndAsync(current, "browser_disconnected");
     }
-    private async Task AcceptOfferAsync(RemoteSession current, JsonElement offer)
+    private async Task AcceptOfferAsync(RemoteSession current, JsonElement offer, string authenticationTag)
     {
-        try { await current.OfferAsync(offer); }
+        try { await current.OfferAsync(offer, authenticationTag); }
         catch (Exception ex) { HostLog.Error("Negotiation failed", ex); await EndAsync(current, "negotiation_failed"); }
     }
-    private async Task RequestAsync(JsonElement request)
+    private async Task StartOpaqueLoginAsync(JsonElement request)
     {
         if (request.Text("host_id") != options.Id) return;
-        var sid = request.Text("browser_sid"); var nonce = request.Text("session_id");
-        if (sid.Length is < 1 or > 128 || nonce.Length is < 16 or > 128) return;
+        var sid = request.Text("browser_sid");
+        var nonce = request.Text("session_id");
+        var invitationId = request.Text("invitation_id");
+        var loginRequest = request.Text("start_login_request", "");
+        if (sid.Length is < 1 or > 128 || nonce.Length is < 16 or > 128
+            || invitationId.Length is < 1 or > 128 || loginRequest.Length is < 1 or > 64 * 1024)
+            return;
+
         await gate.WaitAsync();
         try
         {
-            var now = Environment.TickCount64;
-            while (failures.TryPeek(out var time) && now - time > 60000) failures.Dequeue();
-            var provided = SHA256.HashData(Encoding.UTF8.GetBytes(request.Text("password")));
-            var valid = CryptographicOperations.FixedTimeEquals(passwordHash, provided);
-            CryptographicOperations.ZeroMemory(provided);
-            if (!valid || failures.Count >= 10 || session is not null || disposed)
+            PruneAttempts(opaqueAttempts);
+            if (disposed || session is not null || pendingLogins.Count != 0 || opaqueAttempts.Count >= 10)
             {
-                if (!valid && failures.Count < 10) failures.Enqueue(now);
-                await relay.EmitAsync("session_denied", new { browser_sid = sid, host_id = options.Id, session_id = nonce,
-                    reason = session is not null ? "host_busy" : "authentication_failed" });
+                await DenyAsync(sid, nonce, "invitation_unavailable");
                 return;
             }
-            var ice = ParseIce(request);
-            Program.Log($"Session configuration: {ice.Count} ICE URLs; audio: {options.Audio}; encoder: {options.Media.Encoder}");
-            session = new RemoteSession(options.Id, sid, nonce, relay, ice, options.Media, options.Audio, Program.Log, EndAsync);
-            await relay.EmitAsync("session_ready", new { browser_sid = sid, host_id = options.Id, session_id = nonce });
-            HostLog.Info("Browser authenticated. Remote session starting.");
+            opaqueAttempts.Enqueue(Environment.TickCount64);
+            if (!await HostAccessStore.CanUseInvitationAsync(opaque, invitationId))
+            {
+                await DenyAsync(sid, nonce, "invitation_unavailable");
+                return;
+            }
+            var invitation = await HostAccessStore.GetInvitationAsync(opaque, invitationId);
+            if (invitation is null)
+            {
+                await DenyAsync(sid, nonce, "invitation_unavailable");
+                return;
+            }
+
+            try
+            {
+                var ice = ParseIce(request);
+                var result = await opaque.RequestAsync(new
+                {
+                    op = "startLogin",
+                    serverSetup = (await HostAccessStore.LoadOrCreateAsync(opaque)).ServerSetup,
+                    registrationRecord = invitation.RegistrationRecord,
+                    startLoginRequest = loginRequest,
+                    userIdentifier = invitation.Id,
+                });
+                var serverState = result.GetProperty("serverLoginState").GetString()
+                    ?? throw new InvalidDataException("The OPAQUE helper returned no login state.");
+                var loginResponse = result.GetProperty("loginResponse").GetString()
+                    ?? throw new InvalidDataException("The OPAQUE helper returned no login response.");
+                pendingLogins.Add(nonce, new PendingOpaqueLogin(sid, invitationId, serverState, ice));
+                await relay.EmitAsync("opaque_login_response", new
+                {
+                    browser_sid = sid, host_id = options.Id, session_id = nonce, login_response = loginResponse,
+                });
+                _ = ExpirePendingLoginAsync(nonce, sid);
+            }
+            catch (Exception ex)
+            {
+                pendingLogins.Remove(nonce);
+                HostLog.Error("OPAQUE invitation login could not be started.", ex);
+                await DenyAsync(sid, nonce, "invitation_unavailable");
+            }
         }
         finally { gate.Release(); }
     }
+
+    private async Task FinishOpaqueLoginAsync(JsonElement request)
+    {
+        if (request.Text("host_id") != options.Id) return;
+        var sid = request.Text("browser_sid");
+        var nonce = request.Text("session_id");
+        var finishRequest = request.Text("finish_login_request", "");
+        if (sid.Length is < 1 or > 128 || nonce.Length is < 16 or > 128
+            || finishRequest.Length is < 1 or > 64 * 1024)
+            return;
+
+        await gate.WaitAsync();
+        try
+        {
+            if (!pendingLogins.TryGetValue(nonce, out var pending) || pending.BrowserSid != sid
+                || session is not null || disposed)
+                return;
+            pendingLogins.Remove(nonce);
+            string sessionKey;
+            try
+            {
+                var result = await opaque.RequestAsync(new
+                {
+                    op = "finishLogin",
+                    serverLoginState = pending.ServerLoginState,
+                    finishLoginRequest = finishRequest,
+                });
+                sessionKey = result.GetProperty("sessionKey").GetString()
+                    ?? throw new InvalidDataException("The OPAQUE helper returned no session key.");
+            }
+            catch (Exception ex)
+            {
+                HostLog.Debug($"OPAQUE proof rejected for session {nonce}.");
+                if (ex is not InvalidOperationException and not InvalidDataException)
+                    HostLog.Error("OPAQUE invitation login verification failed.", ex);
+                await DenyAsync(sid, nonce, "authentication_failed");
+                return;
+            }
+
+            if (!await HostAccessStore.CanUseInvitationAsync(opaque, pending.InvitationId))
+            {
+                await DenyAsync(sid, nonce, "invitation_unavailable");
+                return;
+            }
+            if (await HostAccessStore.RequireOwnerApprovalAsync(opaque))
+            {
+                tray?.SetConnectionStatus("Waiting for your connection approval.", connected: true);
+                if (tray is null || !await tray.ConfirmConnectionAsync("an invited browser user", CancellationToken.None))
+                {
+                    await DenyAsync(sid, nonce, "owner_denied");
+                    return;
+                }
+            }
+            var sessionKeyBytes = DecodeToken(sessionKey);
+            try
+            {
+                session = new RemoteSession(options.Id, sid, nonce, relay, pending.IceServers, options.Media,
+                    options.Audio, Program.Log, EndAsync, sessionKeyBytes);
+            }
+            finally { CryptographicOperations.ZeroMemory(sessionKeyBytes); }
+            sessionInvitationId = pending.InvitationId;
+            if (!await HostAccessStore.MarkInvitationAcceptedAsync(opaque, pending.InvitationId))
+            {
+                await session.DisposeAsync();
+                session = null;
+                sessionInvitationId = null;
+                await DenyAsync(sid, nonce, "invitation_unavailable");
+                return;
+            }
+            await relay.EmitAsync("session_ready", new { browser_sid = sid, host_id = options.Id, session_id = nonce });
+            HostLog.Info("Invited browser authenticated. Remote session starting.");
+            tray?.SetConnectionStatus("Remote control session active.", connected: true);
+        }
+        finally { gate.Release(); }
+    }
+
+    private async Task DenyAsync(string sid, string nonce, string reason) =>
+        await relay.EmitAsync("session_denied", new
+        {
+            browser_sid = sid, host_id = options.Id, session_id = nonce, reason,
+        });
+
+    private async Task ExpirePendingLoginAsync(string nonce, string sid)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(60));
+        await gate.WaitAsync();
+        try
+        {
+            if (pendingLogins.TryGetValue(nonce, out var pending) && pending.BrowserSid == sid)
+            {
+                pendingLogins.Remove(nonce);
+                await DenyAsync(sid, nonce, "login_timeout");
+            }
+        }
+        finally { gate.Release(); }
+    }
+
+    private static void PruneAttempts(Queue<long> attempts)
+    {
+        var now = Environment.TickCount64;
+        while (attempts.TryPeek(out var time) && now - time > 60000) attempts.Dequeue();
+    }
+
+    private static byte[] DecodeToken(string value)
+    {
+        var encoded = value.Replace('-', '+').Replace('_', '/');
+        encoded += new string('=', (4 - encoded.Length % 4) % 4);
+        return Convert.FromBase64String(encoded);
+    }
+
+    private sealed record PendingOpaqueLogin(
+        string BrowserSid, string InvitationId, string ServerLoginState, List<RTCIceServer> IceServers);
     private static List<RTCIceServer> ParseIce(JsonElement request)
     {
         var result = new List<RTCIceServer>();
@@ -268,16 +483,35 @@ internal sealed class HostController : IAsyncDisposable
             if (session != current) return;
             session = null;
             await current.DisposeAsync();
+            if (sessionInvitationId is { } invitationId)
+            {
+                sessionInvitationId = null;
+                await HostAccessStore.MarkInvitationDisconnectedAsync(opaque, invitationId);
+            }
             try { await relay.EmitAsync("session_ended", new { browser_sid = current.BrowserSid, host_id = options.Id,
                 session_id = current.SessionId, reason = reason }); } catch { }
             HostLog.Info("Session ended: " + reason);
+            tray?.SetConnectionStatus("Connected to relay; waiting for an invitation.", connected: true);
         }
         finally { gate.Release(); }
     }
     public async ValueTask DisposeAsync()
     {
+        HostAccessStore.InvitationRevoked -= OnInvitationRevoked;
         await gate.WaitAsync();
-        try { disposed = true; var current = session; session = null; if (current is not null) await current.DisposeAsync(); }
+        try
+        {
+            disposed = true;
+            pendingLogins.Clear();
+            var current = session;
+            session = null;
+            if (current is not null) await current.DisposeAsync();
+            if (sessionInvitationId is { } invitationId)
+            {
+                sessionInvitationId = null;
+                await HostAccessStore.MarkInvitationDisconnectedAsync(opaque, invitationId);
+            }
+        }
         finally { gate.Release(); }
     }
 }

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Threading.Channels;
+using System.Diagnostics;
 
 namespace RemoteControlHost;
 
@@ -8,7 +9,6 @@ internal static class HostLog
     private static readonly Channel<string> lines = Channel.CreateBounded<string>(new BoundedChannelOptions(2048)
     { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
     private static Task? writer;
-    private static string? password;
     internal static bool DebugEnabled { get; set; }
     internal static string DirectoryPath { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Temp", "RemoteControlHost", "logs");
@@ -31,7 +31,6 @@ internal static class HostLog
         writer = WriteAsync(stream);
     }
 
-    internal static void ProtectPassword(string value) => password = value;
     internal static void Info(string message) => Write("INFO", message);
     internal static void Debug(string message) { if (DebugEnabled) Write("DEBUG", message); }
     internal static void Error(string message, Exception? error = null) =>
@@ -39,10 +38,8 @@ internal static class HostLog
 
     private static void Write(string level, string message)
     {
-        if (!string.IsNullOrEmpty(password)) message = message.Replace(password, "[redacted]", StringComparison.Ordinal);
         var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{level}] {message}";
         lines.Writer.TryWrite(line);
-        HostConsole.WriteLine(line);
     }
 
     private static async Task WriteAsync(FileStream stream)
@@ -68,7 +65,7 @@ internal static class HostLog
                 count += Encoding.UTF8.GetByteCount(line) + 2;
             }
         }
-        catch (Exception ex) { HostConsole.WriteLine("Log writer failed: " + ex.Message); }
+        catch (Exception ex) { Trace.WriteLine("Log writer failed: " + ex.Message); }
         finally { await output.DisposeAsync(); }
     }
 
@@ -78,8 +75,7 @@ internal static class HostLog
         if (writer is not null)
         {
             try { await writer; }
-            catch (Exception ex) { HostConsole.WriteLine("Log writer failed: " + ex.Message); }
+            catch (Exception ex) { Trace.WriteLine("Log writer failed: " + ex.Message); }
         }
-        password = null;
     }
 }
