@@ -452,7 +452,7 @@ def account_kdf_salt():
             'SELECT kdf_salt FROM accounts WHERE email=?', (email,)
         ).fetchone()
     if not row:
-        return jsonify(error='Account not found'), 404
+        return jsonify(error='Invalid email or password'), 404
     return jsonify(kdf_salt=row['kdf_salt'])
 
 
