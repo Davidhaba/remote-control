@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import sqlite3
 import threading
 import time
 import signal
@@ -65,6 +66,40 @@ def _public_origin():
     return value.rstrip('/')
 
 
+def _client_origin():
+    value = os.environ.get('RTC_CLIENT_ORIGIN', '').strip()
+    if not value:
+        return None
+    parsed = urlsplit(value)
+    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
+            or parsed.path not in ('', '/') or parsed.query or parsed.fragment
+            or any(character.isspace() for character in value)):
+        raise ValueError('RTC_CLIENT_ORIGIN must be an HTTPS origin, for example https://client.example.com')
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError('RTC_CLIENT_ORIGIN contains an invalid port.') from exc
+    return value.rstrip('/')
+
+
+def _configured_origins():
+    client_origin = app.config.get('CLIENT_ORIGIN')
+    if client_origin:
+        return [client_origin]
+    public_origin = app.config.get('PUBLIC_ORIGIN')
+    return [public_origin] if public_origin else []
+
+
+def _origin_allowed(origin):
+    if not origin:
+        return False
+    normalized = origin.rstrip('/')
+    allowed = _configured_origins()
+    if not allowed:
+        allowed = [request.host_url.rstrip('/')]
+    return normalized in allowed
+
+
 def _read_ice_servers():
     raw = os.environ.get('RTC_ICE_SERVERS', json.dumps(DEFAULT_ICE_SERVERS))
     try:
@@ -89,6 +124,7 @@ def _read_ice_servers():
 app = Flask(__name__)
 app.config.update(
     PUBLIC_ORIGIN=_public_origin(),
+    CLIENT_ORIGIN=_client_origin(),
     SECRET_KEY=os.environ.get('RTC_SECRET_KEY') or secrets.token_hex(32),
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE='Strict',
@@ -110,9 +146,82 @@ app.config.update(
 if os.environ.get('RTC_TRUST_PROXY') == '1':
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
+ACCOUNT_DB = os.environ.get('RTC_ACCOUNT_DB', '').strip() or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'remote-control-accounts.sqlite3')
+
+
+def _account_db():
+    connection = sqlite3.connect(ACCOUNT_DB, timeout=5)
+    connection.row_factory = sqlite3.Row
+    connection.execute('PRAGMA foreign_keys=ON')
+    connection.execute('PRAGMA busy_timeout=5000')
+    return connection
+
+
+def _init_account_db():
+    os.makedirs(os.path.dirname(os.path.abspath(ACCOUNT_DB)), exist_ok=True)
+    with _account_db() as connection:
+        connection.executescript("""
+        CREATE TABLE IF NOT EXISTS accounts (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            password_verifier TEXT NOT NULL,
+            kdf_salt TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS account_sessions (
+            token_hash TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            expires_at REAL NOT NULL,
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS saved_invitations (
+            account_id TEXT NOT NULL,
+            invitation_id TEXT NOT NULL,
+            host_id TEXT NOT NULL,
+            host_name TEXT NOT NULL,
+            expires_at TEXT,
+            ciphertext TEXT NOT NULL,
+            nonce TEXT NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY(account_id, invitation_id),
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS account_sessions_expiry
+            ON account_sessions(expires_at);
+        """)
+
+
+_init_account_db()
+
+
+def _b64_random(bytes_count=32):
+    return base64.urlsafe_b64encode(secrets.token_bytes(bytes_count)).decode().rstrip('=')
+
+
+def _account_from_request():
+    authorization = request.headers.get('Authorization', '')
+    token = authorization.removeprefix('Bearer ').strip() if authorization.startswith('Bearer ') else ''
+    if not token:
+        token = session.get('rtc_account_token', '')
+    if not isinstance(token, str) or len(token) < 32 or len(token) > 128:
+        return None
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    now = time.time()
+    with _account_db() as connection:
+        row = connection.execute("""
+            SELECT a.id, a.email, a.kdf_salt
+            FROM account_sessions s
+            JOIN accounts a ON a.id=s.account_id
+            WHERE s.token_hash=? AND s.expires_at>?
+        """, (token_hash, now)).fetchone()
+    if not row:
+        return None
+    return {'id': row['id'], 'email': row['email'], 'kdf_salt': row['kdf_salt']}
+
 socketio = SocketIO(
     app, async_mode=ASYNC_MODE, logger=False, engineio_logger=False,
-    cors_allowed_origins=[app.config['PUBLIC_ORIGIN']] if app.config['PUBLIC_ORIGIN'] else None,
+    cors_allowed_origins=_configured_origins() or None,
     max_http_buffer_size=128 * 1024, ping_interval=25, ping_timeout=20,
     http_compression=False,
 )
@@ -123,8 +232,9 @@ browser_sessions = {}
 socket_owners = {}
 active_socket_ids = set()
 connection_attempts = {}
+account_attempts = {}
 state_lock = threading.RLock()
-HOST_RESPONSE_TIMEOUT = 15
+HOST_RESPONSE_TIMEOUT = 40
 CONNECT_ATTEMPTS_PER_MINUTE = 12
 
 
@@ -165,15 +275,21 @@ def _finish_session(browser_sid, reason, expected=None):
         browser_sessions.pop(browser_sid)
         current['connect_result'] = 'unavailable'
         current['connect_event'].set()
+        current['challenge_result'] = 'unavailable'
+        challenge_event = current.get('challenge_event')
+        if challenge_event is not None:
+            challenge_event.set()
         payload = dict(_envelope(current), reason=reason)
         socketio.emit('session_ended', payload, to=current['host_sid'])
         socketio.emit('session_ended', payload, to=browser_sid)
 
 
 def _owned_socket(data):
-    """HTTP callers must possess the cookie used when their socket connected."""
+    """HTTP callers must possess the owner token associated with their socket."""
     sid = data.get('socket_id')
-    owner = session.get('browser_owner')
+    owner = data.get('browser_token')
+    if not _text(owner, 128):
+        owner = session.get('browser_owner')
     with state_lock:
         return bool(
             _text(sid) and owner and sid in active_socket_ids
@@ -209,8 +325,7 @@ def protect_browser_api():
         if not request.is_json:
             return jsonify(error='JSON request required'), 415
         origin = request.headers.get('Origin')
-        expected_origin = app.config['PUBLIC_ORIGIN'] or request.host_url.rstrip('/')
-        if origin and origin.rstrip('/') != expected_origin:
+        if origin and not _origin_allowed(origin):
             return jsonify(error='Origin is not allowed'), 403
     return None
 
@@ -222,11 +337,19 @@ def response_headers(response):
     response.headers['Referrer-Policy'] = 'same-origin'
     if request.path == '/' or request.path.startswith(('/api/', '/download/')):
         response.headers['Cache-Control'] = 'no-store'
+    origin = request.headers.get('Origin')
+    if request.path.startswith('/api/') and _origin_allowed(origin):
+        response.headers['Access-Control-Allow-Origin'] = origin.rstrip('/')
+        response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
+        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
+        response.vary.add('Origin')
     return response
 
 
 @app.get('/')
 def index():
+    if app.config['CLIENT_ORIGIN']:
+        return redirect(app.config['CLIENT_ORIGIN'] + '/', code=302)
     return render_template('index.html')
 
 
@@ -255,31 +378,271 @@ def download_certificate_file():
     return redirect(app.config['CERTIFICATE_DOWNLOAD_URL'], code=302)
 
 
-@app.get('/api/discover-hosts')
-def discover_hosts():
+def _valid_account_email(value):
+    if not isinstance(value, str):
+        return False
+    value = value.strip().lower()
+    return 3 <= len(value) <= 254 and '@' in value and '.' in value.rsplit('@', 1)[-1]
+
+
+def _valid_verifier(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value.lower())
+
+
+def _account_attempt_allowed(email):
+    now = time.monotonic()
+    key = (request.remote_addr, email)
     with state_lock:
-        hosts = [dict(host_id=host_id, **{
-            key: host[key] for key in ('name', 'hostname', 'address', 'status')
-        }) for host_id, host in registered_hosts.items() if host['sid'] in active_socket_ids]
-    return jsonify(hosts=hosts)
+        for attempt_key, bucket in list(account_attempts.items()):
+            if now - bucket[0] >= 15 * 60:
+                account_attempts.pop(attempt_key, None)
+        bucket = account_attempts.get(key)
+        if bucket is None:
+            if len(account_attempts) >= 4096:
+                return False
+            bucket = account_attempts[key] = [now, 0]
+        if bucket[1] >= 12:
+            return False
+        bucket[1] += 1
+        return True
 
 
-@app.post('/api/connect')
-def connect():
+@app.post('/api/account/register')
+def account_register():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='Invalid JSON object'), 400
+    email = data.get('email', '').strip().lower() if isinstance(data.get('email'), str) else ''
+    password_verifier = data.get('password_verifier', '')
+    kdf_salt = data.get('kdf_salt', '')
+    if not _valid_account_email(email):
+        return jsonify(error='Enter a valid email address'), 400
+    if not _valid_verifier(password_verifier):
+        return jsonify(error='Invalid password verifier'), 400
+    if not isinstance(kdf_salt, str) or not 16 <= len(kdf_salt) <= 128:
+        return jsonify(error='Invalid key derivation salt'), 400
+    if not _account_attempt_allowed(email):
+        return jsonify(error='Too many account attempts. Wait fifteen minutes.'), 429
+    account_id = _b64_random(24)
+    token = _b64_random(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    now = time.time()
+    try:
+        with _account_db() as connection:
+            connection.execute(
+                'INSERT INTO accounts(id,email,password_verifier,kdf_salt,created_at) VALUES(?,?,?,?,?)',
+                (account_id, email, password_verifier.lower(), kdf_salt, now))
+            connection.execute(
+                'INSERT INTO account_sessions(token_hash,account_id,expires_at) VALUES(?,?,?)',
+                (token_hash, account_id, now + 30 * 24 * 60 * 60))
+    except sqlite3.IntegrityError:
+        return jsonify(error='An account already exists for this email'), 409
+    session['rtc_account_token'] = token
+    return jsonify(status='registered', account={'id': account_id, 'email': email},
+                   kdf_salt=kdf_salt, account_token=token)
+
+
+@app.get('/api/account/kdf-salt')
+def account_kdf_salt():
+    email = request.args.get('email', '').strip().lower()
+    if not _valid_account_email(email):
+        return jsonify(error='Account not found'), 404
+    with _account_db() as connection:
+        row = connection.execute(
+            'SELECT kdf_salt FROM accounts WHERE email=?', (email,)
+        ).fetchone()
+    if not row:
+        return jsonify(error='Account not found'), 404
+    return jsonify(kdf_salt=row['kdf_salt'])
+
+
+@app.post('/api/account/login')
+def account_login():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='Invalid JSON object'), 400
+    email = data.get('email', '').strip().lower() if isinstance(data.get('email'), str) else ''
+    password_verifier = data.get('password_verifier', '')
+    if not _valid_account_email(email) or not _valid_verifier(password_verifier):
+        return jsonify(error='Invalid email or password'), 401
+    if not _account_attempt_allowed(email):
+        return jsonify(error='Too many account attempts. Wait fifteen minutes.'), 429
+    with _account_db() as connection:
+        row = connection.execute(
+            'SELECT id,kdf_salt,password_verifier FROM accounts WHERE email=?', (email,)
+        ).fetchone()
+    if not row or not hmac.compare_digest(row['password_verifier'], password_verifier.lower()):
+        return jsonify(error='Invalid email or password'), 401
+    token = _b64_random(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    now = time.time()
+    with _account_db() as connection:
+        connection.execute('DELETE FROM account_sessions WHERE expires_at<=?', (now,))
+        connection.execute(
+            'INSERT INTO account_sessions(token_hash,account_id,expires_at) VALUES(?,?,?)',
+            (token_hash, row['id'], now + 30 * 24 * 60 * 60))
+    session['rtc_account_token'] = token
+    return jsonify(status='logged_in', account={'id': row['id'], 'email': email},
+                   kdf_salt=row['kdf_salt'], account_token=token)
+
+
+@app.post('/api/account/logout')
+def account_logout():
+    account = _account_from_request()
+    authorization = request.headers.get('Authorization', '')
+    token = authorization.removeprefix('Bearer ').strip() if authorization.startswith('Bearer ') else ''
+    if not token:
+        token = session.get('rtc_account_token', '')
+    if isinstance(token, str):
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        with _account_db() as connection:
+            connection.execute('DELETE FROM account_sessions WHERE token_hash=?', (token_hash,))
+    session.pop('rtc_account_token', None)
+    return jsonify(status='logged_out' if account else 'already_logged_out')
+
+
+@app.post('/api/account/sessions/revoke')
+def account_revoke_sessions():
+    account = _account_from_request()
+    if not account:
+        return jsonify(error='Not logged in'), 401
+    authorization = request.headers.get('Authorization', '')
+    token = authorization.removeprefix('Bearer ').strip() if authorization.startswith('Bearer ') else ''
+    if not token:
+        token = session.get('rtc_account_token', '')
+    current_hash = hashlib.sha256(token.encode()).hexdigest() if isinstance(token, str) else ''
+    with _account_db() as connection:
+        connection.execute(
+            'DELETE FROM account_sessions WHERE account_id=? AND token_hash<>?',
+            (account['id'], current_hash))
+    return jsonify(status='other_sessions_revoked')
+
+
+@app.delete('/api/account')
+def account_delete():
+    account = _account_from_request()
+    if not account:
+        return jsonify(error='Not logged in'), 401
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='Invalid JSON object'), 400
+    password_verifier = data.get('password_verifier')
+    if not _valid_verifier(password_verifier):
+        return jsonify(error='Password verification failed'), 401
+    with _account_db() as connection:
+        row = connection.execute(
+            'SELECT password_verifier FROM accounts WHERE id=?', (account['id'],)
+        ).fetchone()
+        if not row or not hmac.compare_digest(row['password_verifier'], password_verifier.lower()):
+            return jsonify(error='Password verification failed'), 401
+        connection.execute('DELETE FROM accounts WHERE id=?', (account['id'],))
+    session.pop('rtc_account_token', None)
+    return jsonify(status='account_deleted')
+
+
+@app.get('/api/account/me')
+def account_me():
+    account = _account_from_request()
+    if not account:
+        return jsonify(error='Not logged in'), 401
+    return jsonify(account=account)
+
+
+def _validate_ciphertext(value, maximum):
+    if not isinstance(value, str) or not 1 <= len(value) <= maximum:
+        return False
+    try:
+        if not all(character in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+                   for character in value):
+            return False
+        padded = value + '=' * ((4 - len(value) % 4) % 4)
+        decoded = base64.urlsafe_b64decode(padded)
+        return 1 <= len(decoded) <= maximum
+    except Exception:
+        return False
+
+
+@app.get('/api/account/invitations')
+def account_invitations():
+    account = _account_from_request()
+    if not account:
+        return jsonify(error='Not logged in'), 401
+    with _account_db() as connection:
+        rows = connection.execute("""
+            SELECT invitation_id,host_id,host_name,expires_at,ciphertext,nonce,updated_at
+            FROM saved_invitations WHERE account_id=? ORDER BY updated_at DESC LIMIT 24
+        """, (account['id'],)).fetchall()
+    return jsonify(invitations=[dict(row) for row in rows])
+
+
+@app.put('/api/account/invitations')
+def account_save_invitation():
+    account = _account_from_request()
+    if not account:
+        return jsonify(error='Not logged in'), 401
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='Invalid JSON object'), 400
+    invitation_id = data.get('invitation_id')
+    host_id = data.get('host_id')
+    host_name = data.get('host_name')
+    ciphertext = data.get('ciphertext')
+    nonce = data.get('nonce')
+    expires_at = data.get('expires_at')
+    if (not isinstance(invitation_id, str) or not 1 <= len(invitation_id) <= 128
+            or not isinstance(host_id, str) or not 1 <= len(host_id) <= 128
+            or not isinstance(host_name, str) or not 1 <= len(host_name) <= 128
+            or not _validate_ciphertext(ciphertext, 8192)
+            or not _validate_ciphertext(nonce, 64)):
+        return jsonify(error='Invalid saved invitation'), 400
+    if expires_at is not None and (not isinstance(expires_at, str) or len(expires_at) > 64):
+        return jsonify(error='Invalid invitation expiry'), 400
+    with _account_db() as connection:
+        connection.execute("""
+            INSERT INTO saved_invitations
+            (account_id,invitation_id,host_id,host_name,expires_at,ciphertext,nonce,updated_at)
+            VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(account_id,invitation_id) DO UPDATE SET
+                host_id=excluded.host_id,host_name=excluded.host_name,
+                expires_at=excluded.expires_at,ciphertext=excluded.ciphertext,
+                nonce=excluded.nonce,updated_at=excluded.updated_at
+        """, (account['id'], invitation_id, host_id, host_name, expires_at,
+              ciphertext, nonce, time.time()))
+    return jsonify(status='saved')
+
+
+@app.delete('/api/account/invitations/<invitation_id>')
+def account_delete_invitation(invitation_id):
+    account = _account_from_request()
+    if not account:
+        return jsonify(error='Not logged in'), 401
+    if len(invitation_id) > 128:
+        return jsonify(error='Invalid invitation'), 400
+    with _account_db() as connection:
+        connection.execute(
+            'DELETE FROM saved_invitations WHERE account_id=? AND invitation_id=?',
+            (account['id'], invitation_id))
+    return jsonify(status='deleted')
+
+
+@app.post('/api/opaque/start')
+def opaque_login_start():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify(error='Invalid JSON object'), 400
     if not _owned_socket(data):
         return jsonify(error='Browser socket is not owned by this session. Reload the page.'), 403
-    host_id = data.get('host_id') or data.get('address')
-    if not _text(host_id, 128):
-        return jsonify(error='Missing host selection'), 400
-    password = data.get('password')
-    if not _text(password, 1024):
-        return jsonify(error='Password is required (maximum 1024 characters)'), 400
+    host_id = data.get('host_id')
+    invitation_id = data.get('invitation_id')
+    start_request = data.get('start_login_request')
+    if not _text(host_id, 128) or not _text(invitation_id, 128):
+        return jsonify(error='Host and invitation are required'), 400
+    if not _text(start_request, 64 * 1024):
+        return jsonify(error='Invalid OPAQUE login request'), 400
+
     browser_sid = data['socket_id']
-    rtc_settings = _rtc_config()
     now = time.monotonic()
+    rtc_settings = _rtc_config()
     with state_lock:
         for key, bucket in list(connection_attempts.items()):
             if now - bucket[0] >= 60:
@@ -294,28 +657,70 @@ def connect():
         host = registered_hosts.get(host_id)
         if not host or host['sid'] not in active_socket_ids:
             return jsonify(error='Selected host is not available'), 404
-        if not _owned_socket(data):
-            return jsonify(error='Browser socket disconnected'), 403
         if browser_sid in browser_sessions:
             return jsonify(error='End the existing session before reconnecting'), 409
         current = {
             'host_id': host_id, 'host_sid': host['sid'], 'browser_sid': browser_sid,
-            'session_id': secrets.token_urlsafe(24), 'authorized': False,
+            'session_id': secrets.token_urlsafe(24), 'authorized': False, 'protocol': 'opaque',
             'connect_event': threading.Event(), 'connect_result': None,
+            'challenge_event': threading.Event(), 'challenge_result': None,
             'offer_count': 0, 'candidate_counts': {'host': 0, 'browser': 0},
         }
         browser_sessions[browser_sid] = current
-        socketio.emit('request_session', dict(
-            _envelope(current), password=password, rtc_config=rtc_settings
+        socketio.emit('opaque_login_start', dict(
+            _envelope(current), invitation_id=invitation_id,
+            start_login_request=start_request, rtc_config=rtc_settings,
         ), to=host['sid'])
 
-    if not current['connect_event'].wait(timeout=HOST_RESPONSE_TIMEOUT):
+    if not current['challenge_event'].wait(timeout=HOST_RESPONSE_TIMEOUT):
         _finish_session(browser_sid, 'host_timeout', current)
         return jsonify(error='Host did not respond'), 504
     with state_lock:
+        if current['challenge_result'] == 'unavailable':
+            return jsonify(error='Session ended before the host responded'), 503
+        if current['challenge_result'] != 'ready':
+            return jsonify(error='Invitation could not be authenticated'), 401
+        if browser_sessions.get(browser_sid) is not current:
+            return jsonify(error='Session ended before the host responded'), 503
+        return jsonify(
+            status='challenge_ready',
+            **_envelope(current),
+            login_response=current['login_response'],
+        )
+
+
+@app.post('/api/opaque/finish')
+def opaque_login_finish():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='Invalid JSON object'), 400
+    if not _owned_socket(data):
+        return jsonify(error='Browser socket is not owned by this session'), 403
+    finish_request = data.get('finish_login_request')
+    session_id = data.get('session_id')
+    if not _text(finish_request, 64 * 1024) or not _text(session_id, 128):
+        return jsonify(error='Invalid OPAQUE login proof'), 400
+    browser_sid = data['socket_id']
+    with state_lock:
+        current = browser_sessions.get(browser_sid)
+        if (current is None or current['protocol'] != 'opaque'
+                or current['session_id'] != session_id or current['challenge_result'] != 'ready'):
+            return jsonify(error='No matching OPAQUE login is pending'), 409
+        host = registered_hosts.get(current['host_id'])
+        if not host or host['sid'] != current['host_sid'] or host['sid'] not in active_socket_ids:
+            _finish_session(browser_sid, 'host_disconnected', current)
+            return jsonify(error='Host is no longer available'), 503
+        socketio.emit('opaque_login_finish', dict(
+            _envelope(current), finish_login_request=finish_request,
+        ), to=current['host_sid'])
+
+    if not current['connect_event'].wait(timeout=HOST_RESPONSE_TIMEOUT):
+        _finish_session(browser_sid, 'host_timeout', current)
+        return jsonify(error='Host did not complete the login'), 504
+    with state_lock:
         result = current['connect_result']
         if result == 'denied':
-            return jsonify(error='Authentication failed'), 401
+            return jsonify(error='Invitation authentication or owner approval failed'), 401
         if result != 'ready' or browser_sessions.get(browser_sid) is not current:
             return jsonify(error='Session ended before connection completed'), 503
         return jsonify(status='connected', **_envelope(current))
@@ -340,7 +745,10 @@ def api_disconnect():
 def handle_socket_connect(auth=None):
     with state_lock:
         active_socket_ids.add(request.sid)
-        if session.get('browser_owner'):
+        owner = auth.get('browser_token') if isinstance(auth, dict) else None
+        if _text(owner, 128):
+            socket_owners[request.sid] = owner
+        elif session.get('browser_owner'):
             socket_owners[request.sid] = session['browser_owner']
 
 
@@ -362,11 +770,7 @@ def handle_register_host(data):
         existing = registered_hosts.get(host_id)
         if existing and existing['sid'] != request.sid:
             return {'error': 'host_id is already online'}
-        registered_hosts[host_id] = {
-            'sid': request.sid, 'status': 'online',
-            **{key: data[key] if _text(data.get(key)) else host_id
-               for key in ('name', 'hostname', 'address')},
-        }
+        registered_hosts[host_id] = {'sid': request.sid}
         host_socket_ids[request.sid] = host_id
     return {'status': 'registered', 'host_id': host_id}
 
@@ -384,6 +788,22 @@ def handle_session_ready(data):
     return {'status': 'ok'}
 
 
+@socketio.on('opaque_login_response')
+def handle_opaque_login_response(data):
+    with state_lock:
+        current = _signal_session(data, 'host', authorized=False)
+        if (current is None or current.get('protocol') != 'opaque'
+                or current['challenge_result'] is not None):
+            return {'error': 'No matching OPAQUE challenge is pending'}
+        login_response = data.get('login_response')
+        if not _text(login_response, 64 * 1024):
+            return {'error': 'Invalid OPAQUE login response'}
+        current['login_response'] = login_response
+        current['challenge_result'] = 'ready'
+        current['challenge_event'].set()
+    return {'status': 'ok'}
+
+
 @socketio.on('session_denied')
 def handle_session_denied(data):
     with state_lock:
@@ -392,6 +812,10 @@ def handle_session_denied(data):
             return {'error': 'No matching pending session'}
         browser_sessions.pop(current['browser_sid'])
         current['connect_result'] = 'denied'
+        current['challenge_result'] = 'denied'
+        challenge_event = current.get('challenge_event')
+        if challenge_event is not None:
+            challenge_event.set()
         current['connect_event'].set()
         socketio.emit('session_denied', dict(_envelope(current), reason='Authentication failed'), to=current['browser_sid'])
     return {'status': 'ok'}
@@ -405,13 +829,22 @@ def _route_description(data, sender, event, field):
         description = data.get(field)
         if not isinstance(description, dict) or description.get('type') != field or not _text(description.get('sdp'), 96 * 1024):
             return {'error': 'Invalid session description'}
+        authentication_tag = data.get('auth_tag')
+        if current.get('protocol') == 'opaque':
+            if not isinstance(authentication_tag, str) or len(authentication_tag) != 43:
+                return {'error': 'Authenticated signaling is required'}
+        elif authentication_tag is not None and not _text(authentication_tag, 64):
+            return {'error': 'Invalid signaling authentication tag'}
         if field == 'offer':
             if current['offer_count'] >= 8:
                 return {'error': 'Offer limit exceeded; reconnect'}
             current['offer_count'] += 1
             current['candidate_counts'] = {'host': 0, 'browser': 0}
         target = current['host_sid'] if sender == 'browser' else current['browser_sid']
-        socketio.emit(event, dict(_envelope(current), **{field: description}), to=target)
+        payload = dict(_envelope(current), **{field: description})
+        if authentication_tag is not None:
+            payload['auth_tag'] = authentication_tag
+        socketio.emit(event, payload, to=target)
     return {'status': 'ok'}
 
 

@@ -2,7 +2,7 @@
 
 Control a Windows PC from a desktop or mobile browser. Remote Control combines a C#/.NET host, a Python signaling relay, and a WebRTC browser client. FFmpeg captures and encodes the screen as H.264; system audio uses Opus.
 
-The relay serves the website, lists available hosts, and exchanges connection information. Screen video, audio, and input travel over WebRTC, directly between peers when possible or through a TURN server when required.
+The relay serves the website and exchanges invitation-authentication and WebRTC signaling messages. Hosts are not publicly listed. Screen video, audio, and input travel over WebRTC, directly between peers when possible or through a TURN server when required.
 
 ## Features
 
@@ -21,10 +21,16 @@ The host targets Windows 10 or later. Releases can include x64 and x86 hosts in 
 1. Open the [default relay website](https://remote-control-ee7w.onrender.com), or use a self-hosted relay.
 2. On the PC to control, download `RemoteControlHost.zip` from **How to start** or the [host release](https://github.com/Davidhaba/remote-control/releases/tag/latest).
 3. Extract the entire ZIP. On 64-bit Windows, run `RemoteControlHost_win64.exe` inside `RemoteControlHost`. On 32-bit Windows, open `x86` and run `RemoteControlHost_win32.exe`. Keep each host beside its matching `ffmpeg.exe` and any included DLLs; FFmpeg is required for screen capture and encoding.
-4. Accept the default relay address or enter a different relay URL, then choose a password of at least eight characters.
-5. Open the same relay in the controlling browser, select the host, and enter its password. Use **Controls** to adjust streaming settings or enable system audio playback.
+4. In the host window, choose **Manage invitations** and select one-time or reusable access. Share the generated link or complete code privately.
+5. Open the same relay website and paste the invitation, or open its link. New invitations expire after 24 hours unless revoked earlier. The owner can require approval for every connection. Use **Controls** to adjust streaming settings or enable system audio playback.
 
-Keep the host running during the session. Use **Exit** in the Windows tray menu, press **Ctrl+C** in the console, or close its console window to stop sharing. Python and a separate .NET installation are not required to run the portable host.
+After a successful connection, the browser can save the invitation on this device for quick reuse. It is stored in browser local storage; it is a bearer credential and must not be left in a shared browser profile.
+
+An optional account can sync saved PCs through the relay. Account passwords never leave the browser: the browser derives a PBKDF2 verifier and a separate AES-GCM key. The relay stores only the verifier, account session hash, and AES-GCM-encrypted invitation payload. Set `RTC_ACCOUNT_DB` to a persistent SQLite file in production; otherwise the relay uses `remote-control-accounts.sqlite3` beside `web_server.py`. Use HTTPS and persistent storage, and back up the SQLite database. Deleting the account/session or browser local data removes the account credential locally; encrypted server rows remain recoverable only while the account master password/key derivation salt is available.
+
+The account dialog can revoke all other signed-in devices and delete the account after password confirmation. Login and registration attempts are rate-limited. Email verification, password recovery, and MFA require an external mail/identity provider and are not enabled in this build.
+
+Keep the host running during the session. The host window and tray icon appear by default. Closing the window hides it but keeps the host running; use **Exit host** in the window or **Exit** in the tray menu to stop sharing. Python and a separate .NET installation are not required to run the portable host.
 
 Releases use a self-signed `Remote Control Server` certificate. The website provides the public certificate and installation instructions. Installing it is optional; trusting a self-signed certificate does not guarantee that SmartScreen or antivirus warnings will disappear.
 
@@ -40,47 +46,38 @@ Run the downloaded executable with `--help` for usage:
 | --- | --- |
 | `--relay URL` | Relay address. Defaults to `RELAY_URL`, or `https://remote-control-ee7w.onrender.com`. |
 | `--id ID` | Host identifier; defaults to the computer name. |
-| `--password-env NAME` | Read the password from the named environment variable. `RC_PASSWORD` is read automatically by default. |
-| `--password VALUE` | Supply a password directly. Prefer the prompt or an environment variable to avoid exposing it in the process command line. |
-| `--debug` | Enable detailed diagnostic output in the console and log files. Without it, only startup, session status, and errors are logged. |
-| `--no-console` | Start without a console window. Supply the password through an argument or environment variable. |
-| `--no-tray` | Disable the Windows tray icon. The icon is shown by default. |
+| `--debug` | Enable detailed diagnostic logging in log files. Without it, only startup, session status, and errors are logged. |
+| `--no-tray` | Disable the host window and Windows tray icon. Both are shown by default. |
+| `--require-owner-approval` / `--no-owner-approval` | Require or disable per-connection owner approval. Approval is enabled by default and can also be changed in the tray menu. |
 | `--encoder NAME` | `auto`, `nvenc`, `qsv`, `amf`, `mf`, or `software`. Default: `auto`. |
 | `--ffmpeg PATH` | Path to FFmpeg. Defaults to `ffmpeg.exe` beside the host, then the system PATH. |
 | `--fps 15\|30\|60` | Initial frame rate. Default: `60`. |
 | `--bitrate KBPS` | Initial bitrate from `500` to `50000` Kbps. Default: `8000`. |
 | `--no-audio` / `--audio` | Disable or enable system audio capture. |
 | `--diagnose` | Probe local screen capture and encoders, then exit without connecting to a relay. |
+| `--opaque-info` | Create or verify the local OPAQUE host identity and print its public-key fingerprint. |
 | `--test-source` | Use synthetic video and disable Windows input injection. Audio defaults to off in this mode. |
 | `--allow-insecure` | Permit an HTTP relay outside loopback for trusted test networks. |
 | `--help` | Display command-line help. |
 
-To launch without interactive prompts in PowerShell:
+Without the host window and tray icon, there is no invitation-management or owner-approval UI. A headless host using
+pre-created invitations must explicitly disable approval with `--no-owner-approval`; do so only when
+unattended access is intended and the host is appropriately secured.
 
-```powershell
-$env:RC_PASSWORD = 'replace-with-a-unique-password'
-.\RemoteControlHost_win64.exe --relay https://relay.example.com
-Remove-Item Env:RC_PASSWORD
-```
-
-For a custom variable, set `$env:REMOTE_HOST_PASSWORD` and pass `--password-env REMOTE_HOST_PASSWORD`. Replace the example password before use.
+The host creates a stable OPAQUE identity on first launch and protects its private setup with Windows DPAPI
+for the current Windows user. Invitation codes are random, high-entropy secrets; OPAQUE authenticates them
+without sending the code to the relay. The browser also pins the host's public key from the invitation, and
+the peers authenticate WebRTC session descriptions. Use the separately hosted static client (see
+[relay deployment](docs/relay.md#independent-static-client-origin)) if the relay operator should not control
+the browser code. When the relay itself serves the page, its operator remains trusted to deliver that code.
 
 ### Background mode and logs
 
-The Windows tray menu provides **Open console**, **Open logs folder**, and **Exit**. Double-clicking the icon also opens the console. **Exit** stops the relay connection and media capture and releases held remote inputs.
+The host window shows relay connection status, host ID, relay URL, and the approval setting. It provides buttons to manage invitations, open logs, and exit. Closing the window hides it; double-click the tray icon or select **Open host window** to show it again. The tray menu also provides invitation management, approval settings, logs, and **Exit**. The host does not open a console; diagnostic details are written to log files.
 
-For background operation with a tray icon:
+The host window and tray icon are available by default. Add `--debug` to write detailed diagnostics to the log files. Add `--no-tray` to run headlessly without the window or icon; use Task Manager or the launching process supervisor to stop it. Background mode does not install a service or enable automatic startup.
 
-```powershell
-$env:RC_PASSWORD = 'replace-with-a-unique-password'
-.\RemoteControlHost_win64.exe --no-console
-```
-
-Add `--debug` for more detailed diagnostics or `--no-tray` to omit the icon. With both `--no-console` and `--no-tray`, use Task Manager or the launching process supervisor to stop the host. Background mode does not install a service or enable automatic startup.
-
-Logs are stored in `%LOCALAPPDATA%\Temp\RemoteControlHost\logs`, including when no console is open. Log filenames include the timestamp and process ID. Files rotate at approximately 5 MB, with up to five rotated parts per running instance; older files are pruned at startup. Debug output includes encoder selection, connection events, ICE negotiation progress, and exception details. Passwords, raw signaling payloads, SDP, and remote keystrokes are not intentionally logged.
-
-`--no-console` skips interactive prompts and uses the configured or default relay address. If no password is provided, the host records a startup error and exits. The GUI executable creates a console only when requested, avoiding a console flash during background startup. For shell scripts that need to wait for it, use `Start-Process -Wait`.
+Logs are stored in `%LOCALAPPDATA%\Temp\RemoteControlHost\logs`. Log filenames include the timestamp and process ID. Files rotate at approximately 5 MB, with up to five rotated parts per running instance; older files are pruned at startup. Debug output includes encoder selection, connection events, ICE negotiation progress, and exception details. Invitation codes, raw signaling payloads, SDP, and remote keystrokes are not intentionally logged.
 
 ## Run a relay
 
@@ -94,7 +91,7 @@ python -m venv .venv
 
 Open `http://127.0.0.1:5000` and start the host with `--relay http://127.0.0.1:5000` for local use. The server binds to `0.0.0.0` by default; set `HOST=127.0.0.1` to restrict it to local access. `PORT` selects the listening port.
 
-With the listed dependencies, direct startup uses gevent. Production deployments need HTTPS and **one process/replica**, because discovery and session state are held in memory. The relay receives the connection password during authentication, so use a trusted relay and TLS endpoint. Host, relay, and browser client must use compatible protocol versions.
+With the listed dependencies, direct startup uses gevent. Production deployments need HTTPS and **one process/replica**, because host registrations, pending authentication, and session state are held in memory. The relay forwards OPAQUE messages and WebRTC signaling but does not receive invitation codes. Host, relay, and browser client must use compatible protocol versions.
 
 See [relay deployment and protocol](docs/relay.md) for Linux/Gunicorn startup, reverse-proxy settings, cookies, registration controls, and download configuration.
 
@@ -106,12 +103,12 @@ For an independent deployment, configure its TURN service through `RTC_ICE_SERVE
 
 ## Build a Windows release
 
-Build on 64-bit Windows with the .NET 10 SDK, Python 3.13+, and a 64-bit Windows FFmpeg distribution with screen-capture support and H.264 encoders. The build automatically downloads a pinned 32-bit FFmpeg distribution when no local override is available:
+Build on 64-bit Windows with the .NET 10 SDK, Rust 1.85 or later with the Windows MSVC build tools, Python 3.13+, and a 64-bit Windows FFmpeg distribution with screen-capture support and H.264 encoders. For a combined x64/x86 release, install both Rust targets (`rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc`). The build automatically downloads a pinned 32-bit FFmpeg distribution when no local override is available:
 
 ```powershell
-python build.py
+python build_host.py
 # Or specify both FFmpeg executables explicitly:
-python build.py --ffmpeg C:\Tools\ffmpeg-x64\bin\ffmpeg.exe --ffmpeg-x86 C:\Tools\ffmpeg-x86\bin\ffmpeg.exe
+python build_host.py --ffmpeg C:\Tools\ffmpeg-x64\bin\ffmpeg.exe --ffmpeg-x86 C:\Tools\ffmpeg-x86\bin\ffmpeg.exe
 ```
 
 The build produces:
@@ -123,30 +120,34 @@ release/
   RemoteControlHost.zip
   RemoteControlHost/
     RemoteControlHost_win64.exe
+    opaque-server.exe
     ffmpeg.exe
     README.txt
     LICENSE
     licenses/
     x86/
       RemoteControlHost_win32.exe
+      opaque-server.exe
       ffmpeg.exe
       LICENSE
       licenses/
 ```
 
-Both hosts are packaged in the same `RemoteControlHost.zip`, with a separate FFmpeg for each architecture. Shared FFmpeg distributions also include the DLLs from their executable directory; standalone distributions need no additional DLLs. The build verifies the PE architecture of both hosts and both FFmpeg distributions.
+Both hosts are packaged in the same `RemoteControlHost.zip`, with a matching OPAQUE helper and separate FFmpeg for each architecture. Rust dependency licenses are included under each architecture's `licenses/rust/` folder. Shared FFmpeg distributions also include the DLLs from their executable directory; standalone distributions need no additional DLLs. The build verifies the PE architecture of both hosts, both OPAQUE helpers, and both FFmpeg distributions.
 
-`--ffmpeg` (also `--ffmpeg-x64`) defaults to FFmpeg on PATH. The x86 dependency is selected from `--ffmpeg-x86`, `FFMPEG_X86`, `tools/ffmpeg-x86/bin/ffmpeg.exe`, or an existing `release/RemoteControlHost/x86/ffmpeg.exe`. If none is available, `tools/fetch_ffmpeg.py` downloads a pinned static GPL build from [defisym/FFmpeg-Builds-Win32](https://github.com/defisym/FFmpeg-Builds-Win32/releases/tag/autobuild-2026-08-31-18-58), verifies its SHA-256, and caches it under `.build/dependencies/`. Later builds reuse the verified cache without downloading it again. The first automatic download requires Internet access; cache contents can be prepared with `python build.py --prepare-dependencies` without creating a release or incrementing the counter.
+`--ffmpeg` (also `--ffmpeg-x64`) defaults to FFmpeg on PATH. The x86 dependency is selected from `--ffmpeg-x86`, `FFMPEG_X86`, `tools/ffmpeg-x86/bin/ffmpeg.exe`, or an existing `release/RemoteControlHost/x86/ffmpeg.exe`. If none is available, `tools/fetch_ffmpeg.py` downloads a pinned static GPL build from [defisym/FFmpeg-Builds-Win32](https://github.com/defisym/FFmpeg-Builds-Win32/releases/tag/autobuild-2026-08-31-18-58), verifies its SHA-256, and caches it under `.build/dependencies/`. Later builds reuse the verified cache without downloading it again. The first automatic download requires Internet access; cache contents can be prepared with `python build_host.py --prepare-dependencies` without creating a release or incrementing the counter.
+
+The host executable is published as a compressed single file with ReadyToRun enabled. This substantially reduces its download size at a small cost to process startup for decompression; FFmpeg and the OPAQUE helper remain separate architecture-matched files.
 
 A 64-bit FFmpeg cannot substitute for a 32-bit build. An invalid explicit path, architecture mismatch, or failed download stops packaging before the release counter is changed. Use `--x64-only` when only a 64-bit archive is needed. Downloaded binaries are build dependencies and are not committed to the repository. Their license and download provenance are included in the release's FFmpeg notices. Updating the pinned dependency requires updating both its URL and SHA-256 in `tools/fetch_ffmpeg.py`.
 
-Each successful combined build increments `release/build_number.txt` once. Both executables use the same FileVersion and ProductVersion, including the build number as the fourth component. OriginalFilename matches each EXE name. For example, build `17` has version `2.0.0.17` in both files. Both hosts must publish and sign successfully before the archive and counter are replaced. Concurrent release builds are blocked.
+Each successful combined build increments `release/build_number.txt` once. Both executables use the same FileVersion and ProductVersion, including the build number as the fourth component. OriginalFilename matches each EXE name. For example, build `17` has version `2.0.1.17` in both files. Both hosts must publish and sign successfully before the archive and counter are replaced. Concurrent release builds are blocked.
 
 `--no-restore` is available when dependencies have already been restored. Omit it after deleting `obj`, `bin`, or package caches. Generated build directories do not belong in source control; preserve `release/build_number.txt` to continue a release sequence.
 
 ### Release signing
 
-`build.py` generates version resources through `tools/windows_version.py` and signs each executable with SHA256 Authenticode through `tools/sign_release.ps1` before packaging it. Both architectures use the same signing certificate.
+`build_host.py` generates version resources through `tools/windows_version.py` and signs each executable with SHA256 Authenticode through `tools/sign_release.ps1` before packaging it. Both architectures use the same signing certificate.
 
 If `release/RemoteControlCertificate.crt` exists, its matching private key must be available in `Cert:\CurrentUser\My`. Without an existing CRT, the build reuses a valid `CN=Remote Control Server` code-signing certificate or creates a self-signed certificate. A missing key, expired certificate, or signing error stops the build.
 
@@ -186,6 +187,7 @@ dotnet run --project native/RemoteControlHost.MediaTests -c Release -- --video-s
 Browser checks require installed Chrome or Edge. The end-to-end tests run a local relay, native host, and browser with synthetic video and Windows input injection disabled:
 
 ```powershell
+cargo build --locked --release --manifest-path native\OpaqueServer\Cargo.toml --target x86_64-pc-windows-msvc
 dotnet build native/RemoteControlHost -c Release
 .\.venv\Scripts\python.exe tests/test_e2e.py
 .\.venv\Scripts\python.exe tests/test_e2e.py --loss --audio
