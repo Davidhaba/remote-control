@@ -5,6 +5,8 @@ import base64
 import hashlib
 import hmac
 import os
+import secrets
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -16,11 +18,15 @@ with patch.dict(os.environ, {'RTC_ASYNC_MODE': 'threading'}):
 class RelayTests(unittest.TestCase):
     def setUp(self):
         relay.app.config.update(TESTING=True, HOST_REGISTRATION_TOKEN='', TURN_URLS=[],
-                                TURN_SHARED_SECRET='', TURN_USERNAME='', TURN_PASSWORD='')
+                                TURN_SHARED_SECRET='', TURN_USERNAME='', TURN_PASSWORD='', CLIENT_ORIGIN=None)
+        account_db = tempfile.NamedTemporaryFile(prefix='remote-control-test-', suffix='.sqlite3', delete=False)
+        account_db.close()
+        relay.ACCOUNT_DB = account_db.name
+        relay._init_account_db()
         with relay.state_lock:
             for mapping in (relay.registered_hosts, relay.host_socket_ids,
                             relay.browser_sessions, relay.socket_owners,
-                            relay.connection_attempts):
+                            relay.connection_attempts, relay.account_attempts):
                 mapping.clear()
             relay.active_socket_ids.clear()
         self.pool = ThreadPoolExecutor(max_workers=2)
@@ -31,11 +37,114 @@ class RelayTests(unittest.TestCase):
         ack = self.host.emit('register_host', {'host_id': 'desktop', 'name': 'Desktop'}, callback=True)
         self.assertEqual(ack['status'], 'registered')
 
+    def test_client_origin_must_be_an_exact_https_origin(self):
+        with patch.dict(os.environ, {'RTC_CLIENT_ORIGIN': 'https://client.example.test'}):
+            self.assertEqual(relay._client_origin(), 'https://client.example.test')
+        for value in ('http://client.example.test', 'https://client.example.test/path',
+                      'https://user:pass@client.example.test', 'https://client.example.test:bad'):
+            with self.subTest(value=value), patch.dict(os.environ, {'RTC_CLIENT_ORIGIN': value}):
+                with self.assertRaises(ValueError):
+                    relay._client_origin()
+
+    def test_account_register_login_save_and_delete_invitation(self):
+        email = f"test-{secrets.token_hex(6)}@example.test"
+        verifier = 'a' * 64
+        register = self.http.post('/api/account/register', json={
+            'email': email, 'password_verifier': verifier, 'kdf_salt': 'MDAwMDAwMDAwMDAwMDAwMA',
+        })
+        self.assertEqual(register.status_code, 200)
+        token = register.get_json()['account_token']
+        headers = {'Authorization': 'Bearer ' + token}
+        saved = self.http.put('/api/account/invitations', headers=headers, json={
+            'invitation_id': 'invite-test',
+            'host_id': 'desktop',
+            'host_name': 'Office PC',
+            'expires_at': '2027-01-01T00:00:00Z',
+            'ciphertext': 'YWJj',
+            'nonce': 'MTIz',
+        })
+        self.assertEqual(saved.status_code, 200)
+        listed = self.http.get('/api/account/invitations', headers=headers)
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(listed.get_json()['invitations'][0]['invitation_id'], 'invite-test')
+        deleted = self.http.delete('/api/account/invitations/invite-test', headers=headers)
+        self.assertEqual(deleted.status_code, 200)
+
+    def test_account_login_and_saved_pc_isolation(self):
+        first_email = f"first-{secrets.token_hex(4)}@example.test"
+        second_email = f"second-{secrets.token_hex(4)}@example.test"
+        verifier = 'b' * 64
+        first = self.http.post('/api/account/register', json={
+            'email': first_email, 'password_verifier': verifier, 'kdf_salt': 'Zmlyc3QtMTIzNDU2Nzg',
+        })
+        second = self.http.post('/api/account/register', json={
+            'email': second_email, 'password_verifier': 'c' * 64,
+            'kdf_salt': 'c2Vjb25kLTEyMzQ1Njc4',
+        })
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        wrong = self.http.post('/api/account/login', json={
+            'email': first_email, 'password_verifier': 'd' * 64,
+        })
+        self.assertEqual(wrong.status_code, 401)
+        first_login = self.http.post('/api/account/login', json={
+            'email': first_email, 'password_verifier': verifier,
+        })
+        self.assertEqual(first_login.status_code, 200)
+        first_token = first_login.get_json()['account_token']
+        saved = self.http.put('/api/account/invitations',
+                              headers={'Authorization': 'Bearer ' + first_token}, json={
+            'invitation_id': 'private-invite',
+            'host_id': 'desktop',
+            'host_name': 'Private PC',
+            'ciphertext': 'YWJjZA',
+            'nonce': 'MTIzNA',
+        })
+        self.assertEqual(saved.status_code, 200)
+        second_token = second.get_json()['account_token']
+        isolated = self.http.get('/api/account/invitations',
+                                 headers={'Authorization': 'Bearer ' + second_token})
+        self.assertEqual(isolated.status_code, 200)
+        self.assertEqual(isolated.get_json()['invitations'], [])
+
+    def test_account_delete_and_revoke_other_sessions(self):
+        email = f"delete-{secrets.token_hex(4)}@example.test"
+        verifier = 'e' * 64
+        register = self.http.post('/api/account/register', json={
+            'email': email, 'password_verifier': verifier,
+            'kdf_salt': 'ZGVsZXRlLTEyMzQ1Njc4',
+        })
+        self.assertEqual(register.status_code, 200)
+        first_token = register.get_json()['account_token']
+        login = self.http.post('/api/account/login', json={
+            'email': email, 'password_verifier': verifier,
+        })
+        self.assertEqual(login.status_code, 200)
+        second_token = login.get_json()['account_token']
+        revoke = self.http.post('/api/account/sessions/revoke',
+                                headers={'Authorization': 'Bearer ' + second_token},
+                                json={})
+        self.assertEqual(revoke.status_code, 200)
+        first = self.http.get('/api/account/me',
+                              headers={'Authorization': 'Bearer ' + first_token})
+        self.assertEqual(first.status_code, 401)
+        deleted = self.http.delete('/api/account',
+                                   headers={'Authorization': 'Bearer ' + second_token},
+                                   json={'password_verifier': verifier})
+        self.assertEqual(deleted.status_code, 200)
+        missing = self.http.get('/api/account/me',
+                                headers={'Authorization': 'Bearer ' + second_token})
+        self.assertEqual(missing.status_code, 401)
+
     def tearDown(self):
         for client in self.clients:
             if client.is_connected():
                 client.disconnect()
         self.pool.shutdown(wait=True)
+        try:
+            os.unlink(relay.ACCOUNT_DB)
+        except (FileNotFoundError, PermissionError):
+            pass
 
     def new_browser(self):
         http = relay.app.test_client()
@@ -51,45 +160,149 @@ class RelayTests(unittest.TestCase):
     def begin_connect(self, http=None, sid=None):
         http = http or self.http
         sid = sid or self.sid
-        pending = self.pool.submit(http.post, '/api/connect', json={
-            'host_id': 'desktop', 'socket_id': sid, 'password': 'correct horse battery staple',
+        pending = self.pool.submit(http.post, '/api/opaque/start', json={
+            'host_id': 'desktop', 'socket_id': sid, 'invitation_id': 'invite-123',
+            'start_login_request': 'client-opaque-request',
         })
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            packets = self.received(self.host, 'request_session')
+            packets = self.received(self.host, 'opaque_login_start')
             if packets:
                 return pending, packets[-1]
             time.sleep(0.005)
-        self.fail('Host never received request_session')
+        self.fail('Host never received the OPAQUE challenge')
+
+    def finish_connect(self, start_response, http=None, sid=None):
+        http = http or self.http
+        sid = sid or self.sid
+        pending = self.pool.submit(http.post, '/api/opaque/finish', json={
+            'socket_id': sid, 'session_id': start_response['session_id'],
+            'finish_login_request': 'client-opaque-proof',
+        })
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            packets = self.received(self.host, 'opaque_login_finish')
+            if packets:
+                return pending, packets[-1]
+            time.sleep(0.005)
+        self.fail('Host never received the OPAQUE login proof')
 
     def authorize(self):
-        pending, message = self.begin_connect()
-        self.assertEqual(self.host.emit('session_ready', message, callback=True)['status'], 'ok')
+        pending, challenge = self.begin_connect()
+        self.assertEqual(self.host.emit('opaque_login_response', {
+            **{key: challenge[key] for key in ('browser_sid', 'host_id', 'session_id')},
+            'login_response': 'opaque-server-response',
+        }, callback=True)['status'], 'ok')
         response = pending.result(timeout=2)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json['session_id'], message['session_id'])
-        self.assertIn('rtc_config', message)
+        self.assertEqual(response.json['session_id'], challenge['session_id'])
+        self.assertIn('rtc_config', challenge)
         self.assertNotIn('password', relay.browser_sessions[self.sid])
+        finish, finish_request = self.finish_connect(response.json)
+        self.assertEqual(finish_request['finish_login_request'], 'client-opaque-proof')
+        self.assertEqual(self.host.emit('session_ready', {
+            key: finish_request[key] for key in ('browser_sid', 'host_id', 'session_id')
+        }, callback=True)['status'], 'ok')
+        self.assertEqual(finish.result(timeout=2).status_code, 200)
         self.browser.get_received()
-        return {key: message[key] for key in ('host_id', 'browser_sid', 'session_id')}
+        return {key: challenge[key] for key in ('host_id', 'browser_sid', 'session_id')}
+
+    def test_opaque_challenge_and_finish_are_relayed_without_invitation_secret(self):
+        challenge = self.pool.submit(self.http.post, '/api/opaque/start', json={
+            'host_id': 'desktop', 'socket_id': self.sid, 'invitation_id': 'invite-123',
+            'start_login_request': 'client-opaque-request',
+        })
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            requests = self.received(self.host, 'opaque_login_start')
+            if requests:
+                break
+            time.sleep(0.005)
+        else:
+            self.fail('Host never received the OPAQUE challenge request')
+        request = requests[-1]
+        self.assertNotIn('password', request)
+        self.assertNotIn('invitation_code', request)
+        self.assertEqual(request['invitation_id'], 'invite-123')
+        self.assertEqual(self.host.emit('opaque_login_response', {
+            **{key: request[key] for key in ('browser_sid', 'host_id', 'session_id')},
+            'login_response': 'opaque-server-response',
+            'server_login_state': 'must-not-be-sent',
+        }, callback=True)['status'], 'ok')
+
+        challenge_response = challenge.result(timeout=2)
+        self.assertEqual(challenge_response.status_code, 200)
+        self.assertEqual(challenge_response.json['login_response'], 'opaque-server-response')
+        self.assertNotIn('server_login_state', challenge_response.json)
+        current = relay.browser_sessions[self.sid]
+        self.assertNotIn('invitation_code', current)
+        self.assertNotIn('password', current)
+
+        finished = self.pool.submit(self.http.post, '/api/opaque/finish', json={
+            'socket_id': self.sid, 'session_id': challenge_response.json['session_id'],
+            'finish_login_request': 'client-opaque-proof',
+        })
+        finish_requests = []
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            finish_requests = self.received(self.host, 'opaque_login_finish')
+            if finish_requests:
+                break
+            time.sleep(0.005)
+        self.assertTrue(finish_requests, 'Host never received the OPAQUE proof')
+        self.assertEqual(finish_requests[-1]['finish_login_request'], 'client-opaque-proof')
+        envelope = {key: finish_requests[-1][key] for key in ('browser_sid', 'host_id', 'session_id')}
+        self.assertEqual(self.host.emit('session_ready', envelope, callback=True)['status'], 'ok')
+        self.assertEqual(finished.result(timeout=2).status_code, 200)
 
     def test_http_cannot_spoof_another_browsers_socket(self):
         other_http, _, _ = self.new_browser()
-        for url in ('/api/connect', '/api/disconnect'):
+        for url in ('/api/opaque/start', '/api/disconnect'):
             result = other_http.post(url, json={
-                'socket_id': self.sid, 'host_id': 'desktop', 'password': 'password',
+                'socket_id': self.sid, 'host_id': 'desktop', 'invitation_id': 'invite-123',
+                'start_login_request': 'client-opaque-request',
             })
             self.assertEqual(result.status_code, 403)
         self.assertFalse(relay.browser_sessions)
-        self.assertFalse(self.received(self.host, 'request_session'))
+        self.assertFalse(self.received(self.host, 'opaque_login_start'))
 
     def test_uncookied_socket_cannot_connect(self):
         http = relay.app.test_client()
         browser = relay.socketio.test_client(relay.app, flask_test_client=http)
         self.clients.append(browser)
         sid = relay.socketio.server.manager.sid_from_eio_sid(browser.eio_sid, '/')
-        response = http.post('/api/connect', json={'socket_id': sid, 'host_id': 'desktop', 'password': 'password'})
+        response = http.post('/api/opaque/start', json={
+            'socket_id': sid, 'host_id': 'desktop', 'invitation_id': 'invite-123',
+            'start_login_request': 'client-opaque-request',
+        })
         self.assertEqual(response.status_code, 403)
+
+    def test_separate_client_origin_uses_socket_owner_token_without_cookies(self):
+        origin = 'https://client.example.test'
+        token = 'a' * 64
+        with patch.dict(relay.app.config, {
+            'CLIENT_ORIGIN': origin, 'PUBLIC_ORIGIN': 'https://relay.example.test',
+        }):
+            http = relay.app.test_client()
+            browser = relay.socketio.test_client(relay.app, flask_test_client=http,
+                                                 auth={'browser_token': token})
+            self.clients.append(browser)
+            sid = relay.socketio.server.manager.sid_from_eio_sid(browser.eio_sid, '/')
+            response = http.post('/api/disconnect', json={
+                'socket_id': sid, 'browser_token': token,
+            }, headers={'Origin': origin})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers['Access-Control-Allow-Origin'], origin)
+            self.assertIn('Origin', response.headers['Vary'])
+
+            forged = http.post('/api/disconnect', json={
+                'socket_id': sid, 'browser_token': 'b' * 64,
+            }, headers={'Origin': origin})
+            self.assertEqual(forged.status_code, 403)
+            hostile = http.post('/api/disconnect', json={
+                'socket_id': sid, 'browser_token': token,
+            }, headers={'Origin': 'https://attacker.example.test'})
+            self.assertEqual(hostile.status_code, 403)
 
     def test_same_origin_and_json_are_required(self):
         response = self.http.post('/api/disconnect', json={'socket_id': self.sid}, headers={'Origin': 'https://evil.invalid'})
@@ -99,16 +312,49 @@ class RelayTests(unittest.TestCase):
         response = self.http.post('/api/disconnect', json=['not an object'])
         self.assertEqual(response.status_code, 400)
 
+    def test_client_origin_validation_redirect_and_preflight(self):
+        origin = 'https://client.example.test'
+        with patch.dict(relay.app.config, {'CLIENT_ORIGIN': origin}):
+            root = self.http.get('/')
+            self.assertEqual(root.status_code, 302)
+            self.assertEqual(root.location, origin + '/')
+
+            preflight = self.http.options('/api/opaque/start', headers={
+                'Origin': origin,
+                'Access-Control-Request-Method': 'POST',
+                'Access-Control-Request-Headers': 'content-type',
+            })
+            self.assertEqual(preflight.headers['Access-Control-Allow-Origin'], origin)
+            self.assertIn('POST', preflight.headers['Access-Control-Allow-Methods'])
+
+            hostile = self.http.options('/api/opaque/start', headers={
+                'Origin': 'https://attacker.example.test',
+                'Access-Control-Request-Method': 'POST',
+            })
+            self.assertNotIn('Access-Control-Allow-Origin', hostile.headers)
+            relay_origin = self.http.post('/api/disconnect', json={
+                'socket_id': self.sid,
+            }, headers={'Origin': 'https://relay.example.test'})
+            self.assertEqual(relay_origin.status_code, 403)
+
     def test_unregistered_or_wrong_host_cannot_authorize(self):
         pending, message = self.begin_connect()
         _, attacker, _ = self.new_browser()
-        self.assertIn('error', attacker.emit('session_ready', message, callback=True))
+        challenge = dict({key: message[key] for key in ('browser_sid', 'host_id', 'session_id')},
+                         login_response='attacker-response')
+        self.assertIn('error', attacker.emit('opaque_login_response', challenge, callback=True))
         attacker.emit('register_host', {'host_id': 'different-host'})
-        self.assertIn('error', attacker.emit('session_ready', message, callback=True))
-        self.assertIn('error', attacker.emit('session_denied', message, callback=True))
+        self.assertIn('error', attacker.emit('opaque_login_response', challenge, callback=True))
         self.assertFalse(relay.browser_sessions[self.sid]['authorized'])
+        self.assertEqual(self.host.emit('opaque_login_response', dict(
+            {key: message[key] for key in ('browser_sid', 'host_id', 'session_id')},
+            login_response='valid-response',
+        ), callback=True)['status'], 'ok')
+        challenge_response = pending.result(timeout=2)
+        finish, finish_message = self.finish_connect(challenge_response.json)
+        self.assertIn('error', attacker.emit('session_ready', finish_message, callback=True))
         self.host.emit('session_denied', message)
-        self.assertEqual(pending.result(timeout=2).status_code, 401)
+        self.assertEqual(finish.result(timeout=2).status_code, 401)
         self.assertNotIn(self.sid, relay.browser_sessions)
 
     def test_sdp_before_authentication_is_blocked(self):
@@ -116,14 +362,20 @@ class RelayTests(unittest.TestCase):
         ack = self.browser.emit('webrtc_offer', dict(message, offer={'type': 'offer', 'sdp': 'v=0\r\n'}), callback=True)
         self.assertIn('error', ack)
         self.assertFalse(self.received(self.host, 'webrtc_offer'))
+        self.host.emit('opaque_login_response', dict(
+            {key: message[key] for key in ('browser_sid', 'host_id', 'session_id')},
+            login_response='valid-response',
+        ))
+        self.assertEqual(pending.result(timeout=2).status_code, 200)
         self.host.emit('session_denied', message)
-        self.assertEqual(pending.result(timeout=2).status_code, 401)
 
     def test_valid_sdp_and_ice_route_only_between_authorized_peers(self):
         envelope = self.authorize()
         _, attacker, _ = self.new_browser()
-        offer = dict(envelope, offer={'type': 'offer', 'sdp': 'v=0\r\n'})
-        answer = dict(envelope, answer={'type': 'answer', 'sdp': 'v=0\r\n'})
+        missing_tag = dict(envelope, offer={'type': 'offer', 'sdp': 'v=0\r\n'})
+        self.assertIn('error', self.browser.emit('webrtc_offer', missing_tag, callback=True))
+        offer = dict(envelope, offer={'type': 'offer', 'sdp': 'v=0\r\n'}, auth_tag='A' * 43)
+        answer = dict(envelope, answer={'type': 'answer', 'sdp': 'v=0\r\n'}, auth_tag='B' * 43)
         candidate = dict(envelope, candidate={'candidate': 'candidate:1 1 udp 1 127.0.0.1 1234 typ host'}, target='browser')
         for event, payload in (('webrtc_offer', offer), ('webrtc_answer', answer), ('webrtc_candidate', candidate), ('session_ended', envelope)):
             self.assertIn('error', attacker.emit(event, payload, callback=True))
@@ -150,12 +402,17 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(stale.status_code, 409)
         self.assertEqual(relay.browser_sessions[self.sid]['session_id'], new['session_id'])
 
-    def test_duplicate_connect_cannot_overwrite_pending_authentication(self):
+    def test_duplicate_invitation_login_cannot_overwrite_pending_authentication(self):
         pending, message = self.begin_connect()
-        duplicate = self.http.post('/api/connect', json={'socket_id': self.sid, 'host_id': 'desktop', 'password': 'different'})
+        duplicate = self.http.post('/api/opaque/start', json={
+            'socket_id': self.sid, 'host_id': 'desktop', 'invitation_id': 'another-invite',
+            'start_login_request': 'another-client-request',
+        })
         self.assertEqual(duplicate.status_code, 409)
         self.assertEqual(relay.browser_sessions[self.sid]['session_id'], message['session_id'])
-        self.host.emit('session_denied', message)
+        self.host.emit('session_denied', {
+            key: message[key] for key in ('browser_sid', 'host_id', 'session_id')
+        })
         self.assertEqual(pending.result(timeout=2).status_code, 401)
 
     def test_timeout_cleans_both_peers(self):
@@ -166,12 +423,13 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(self.received(self.host, 'session_ended')[0]['reason'], 'host_timeout')
         self.assertEqual(self.received(self.browser, 'session_ended')[0]['session_id'], message['session_id'])
 
-    def test_host_disconnect_wakes_pending_http_and_removes_discovery(self):
+    def test_host_disconnect_wakes_pending_http_and_public_discovery_is_removed(self):
         pending, _ = self.begin_connect()
         self.host.disconnect()
         self.assertEqual(pending.result(timeout=2).status_code, 503)
         self.assertFalse(relay.browser_sessions)
-        self.assertEqual(self.http.get('/api/discover-hosts').json, {'hosts': []})
+        self.assertEqual(self.http.get('/api/discover-hosts').status_code, 404)
+        self.assertEqual(self.http.post('/api/connect', json={}).status_code, 404)
         self.assertEqual(self.received(self.browser, 'session_ended')[0]['reason'], 'host_disconnected')
 
     def test_browser_disconnect_releases_session_but_not_host(self):
@@ -179,7 +437,7 @@ class RelayTests(unittest.TestCase):
         self.browser.disconnect()
         self.assertFalse(relay.browser_sessions)
         self.assertEqual(self.received(self.host, 'session_ended')[0]['reason'], 'browser_disconnected')
-        self.assertEqual(len(self.http.get('/api/discover-hosts').json['hosts']), 1)
+        self.assertEqual(self.http.get('/api/discover-hosts').status_code, 404)
 
     def test_host_identity_cannot_be_replaced_while_online(self):
         second = relay.socketio.test_client(relay.app)
@@ -198,8 +456,12 @@ class RelayTests(unittest.TestCase):
 
     def test_connection_attempts_are_rate_limited(self):
         with patch.object(relay, 'CONNECT_ATTEMPTS_PER_MINUTE', 1):
-            first = self.http.post('/api/connect', json={'host_id': 'missing', 'socket_id': self.sid, 'password': 'wrong'})
-            second = self.http.post('/api/connect', json={'host_id': 'missing', 'socket_id': self.sid, 'password': 'wrong'})
+            payload = {
+                'host_id': 'missing', 'socket_id': self.sid, 'invitation_id': 'invite-123',
+                'start_login_request': 'client-opaque-request',
+            }
+            first = self.http.post('/api/opaque/start', json=payload)
+            second = self.http.post('/api/opaque/start', json=payload)
         self.assertEqual(first.status_code, 404)
         self.assertEqual(second.status_code, 429)
         self.assertEqual(second.headers['Retry-After'], '60')

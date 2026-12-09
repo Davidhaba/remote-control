@@ -20,7 +20,7 @@ PAGE = re.sub(r"\{\{ url_for\('static', filename='([^']+)'\) \}\}", r'/static/\1
 PAGE = re.sub(r'<link[^>]+https://[^>]+>', '', PAGE)
 PAGE = re.sub(r'<script src="(?:https://[^"]+|/static/vendor/socket.io.min.js)"></script>', '''<script>
 window.__emitted = []; window.__handlers = {};
-window.io = () => ({ id: 'test-browser', on: (name, handler) => { window.__handlers[name] = handler; }, emit: (name, data) => window.__emitted.push([name, data]) });
+window.io = (...args) => { window.__socketArgs = args; return { id: 'test-browser', on: (name, handler) => { window.__handlers[name] = handler; }, emit: (name, data) => window.__emitted.push([name, data]) }; };
 </script>''', PAGE)
 PAGE = PAGE.replace('</body>', '<script src="/frontend-tests.js"></script></body>')
 
@@ -33,7 +33,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/':
             body, content_type = PAGE.encode(), 'text/html; charset=utf-8'
         elif self.path.startswith('/static/'):
-            path = ROOT / 'static' / Path(self.path).name
+            path = ROOT / 'static' / self.path.removeprefix('/static/')
             body = path.read_bytes()
             content_type = 'text/css' if path.suffix == '.css' else 'text/javascript'
         elif self.path == '/frontend-tests.js':

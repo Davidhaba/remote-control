@@ -5,6 +5,181 @@ window.addEventListener('load', async () => {
         try { await run(); results.push({ name, passed: true }); }
         catch (error) { results.push({ name, passed: false, error: error.message }); }
     };
+    await test('relay API uses configured origin and an ephemeral browser token', async () => {
+        assert(window.__socketArgs[0] === location.origin, 'Socket.IO did not use configured relay origin');
+        assert(window.__socketArgs[1].auth.browser_token.length === 64, 'Socket.IO owner token is missing');
+        let captured;
+        const originalFetch = window.fetch;
+        window.fetch = async (url, options) => {
+            captured = { url: String(url), options };
+            return { ok: true, json: async () => ({ status: 'ok' }) };
+        };
+        try {
+            await apiFetch('/api/opaque/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    host_id: 'test-host',
+                    invitation_id: 'test-invitation',
+                    start_login_request: 'client-opaque-request',
+                }),
+            });
+        } finally {
+            window.fetch = originalFetch;
+        }
+        assert(new URL(captured.url).origin === relayOrigin, 'HTTP API did not use configured relay origin');
+        assert(captured.options.credentials === 'omit', 'Cross-origin API must not depend on third-party cookies');
+        assert(JSON.parse(captured.options.body).browser_token === window.__socketArgs[1].auth.browser_token,
+            'HTTP API owner token did not match the Socket.IO token');
+    });
+    await test('account login and registration normalize email addresses', async () => {
+        const originalFetch = window.fetch;
+        const originalDeriveAccountKeys = deriveAccountKeys;
+        const requests = [];
+        document.getElementById('accountEmail').value = '  User@Example.COM  ';
+        deriveAccountKeys = async () => ({ kdfSalt: 'test-salt', verifier: 'test-verifier', aesKey: null });
+        window.fetch = async (url, options) => {
+            requests.push({ url: String(url), options });
+            return { ok: false, json: async () => ({ error: 'test response' }) };
+        };
+        try {
+            await accountLogin();
+            assert(new URL(requests[0].url).searchParams.get('email') === 'user@example.com',
+                'Login did not normalize the email before requesting the account salt');
+            assert(document.getElementById('accountStatus').textContent === 'test response',
+                'Login did not report the account lookup response');
+
+            document.getElementById('accountPassword').value = 'a sufficiently long account password';
+            await accountRegister();
+            assert(requests.length === 2, 'Registration did not reach the relay');
+            assert(JSON.parse(requests[1].options.body).email === 'user@example.com',
+                'Registration did not normalize the email before submitting it');
+            assert(document.getElementById('accountStatus').textContent === 'test response',
+                'Registration did not report the relay response');
+        } finally {
+            window.fetch = originalFetch;
+            deriveAccountKeys = originalDeriveAccountKeys;
+        }
+    });
+    await test('saved PCs sync locally while locked, then unlock and restore from cloud', async () => {
+        const originalFetch = window.fetch;
+        const originalDeriveAccountKeys = deriveAccountKeys;
+        const originalAccountToken = accountToken;
+        const originalAccountMasterKey = accountMasterKey;
+        const originalAccountTokenStorage = localStorage.getItem(ACCOUNT_TOKEN_KEY);
+        const originalSavedInvitations = localStorage.getItem(SAVED_INVITATIONS_KEY);
+        const form = document.getElementById('invitationForm');
+        const originalRequestSubmit = form.requestSubmit;
+        const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+        const stored = [];
+        let nextSaveError = '';
+        let submittedToken = '';
+        const invitationPayload = {
+            version: 1, relayOrigin: location.origin, hostId: 'saved-pc', invitationId: 'saved-invite',
+            code: 'A'.repeat(43), serverPublicKey: 'B'.repeat(43),
+        };
+        const token = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(invitationPayload))))
+            .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+        const cloudOnlyPayload = {
+            ...invitationPayload, hostId: 'cloud-only-pc', invitationId: 'cloud-only-invite',
+        };
+        const cloudOnlyToken = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(cloudOnlyPayload))))
+            .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+        const cloudOnlyNonce = crypto.getRandomValues(new Uint8Array(12));
+        const cloudOnlyCiphertext = await crypto.subtle.encrypt(
+            { name: 'AES-GCM', iv: cloudOnlyNonce }, key, new TextEncoder().encode(cloudOnlyToken));
+        stored.push({
+            invitation_id: 'cloud-only-invite', host_id: 'cloud-only-pc', host_name: 'Cloud-only PC',
+            ciphertext: bytesToBase64Url(new Uint8Array(cloudOnlyCiphertext)),
+            nonce: bytesToBase64Url(cloudOnlyNonce),
+        });
+        deriveAccountKeys = async () => ({ kdfSalt: 'test-salt', verifier: 'test-verifier', aesKey: key });
+        accountToken = 'persisted-account-token-12345678901234567890';
+        accountMasterKey = null;
+        localStorage.setItem(ACCOUNT_TOKEN_KEY, accountToken);
+        localStorage.removeItem(SAVED_INVITATIONS_KEY);
+        window.fetch = async (url, options = {}) => {
+            const parsed = new URL(String(url));
+            if (parsed.pathname === '/api/account/me') {
+                return { ok: true, json: async () => ({ account: { email: 'user@example.com', kdf_salt: 'test-salt' } }) };
+            }
+            if (parsed.pathname === '/api/account/kdf-salt') {
+                return { ok: true, json: async () => ({ kdf_salt: 'test-salt' }) };
+            }
+            if (parsed.pathname === '/api/account/login') {
+                return { ok: true, json: async () => ({ account_token: 'fresh-account-token-12345678901234567890' }) };
+            }
+            if (parsed.pathname === '/api/account/invitations' && options.method === 'PUT') {
+                if (nextSaveError) {
+                    const error = nextSaveError;
+                    nextSaveError = '';
+                    return { ok: false, json: async () => ({ error }) };
+                }
+                const item = JSON.parse(options.body);
+                stored.unshift({
+                    invitation_id: item.invitation_id, host_id: item.host_id, host_name: item.host_name,
+                    ciphertext: item.ciphertext, nonce: item.nonce,
+                });
+                return { ok: true, json: async () => ({ status: 'saved' }) };
+            }
+            if (parsed.pathname === '/api/account/invitations') {
+                return { ok: true, json: async () => ({ invitations: [...stored] }) };
+            }
+            throw new Error(`Unexpected request: ${parsed.pathname}`);
+        };
+        try {
+            await saveSavedInvitation({
+                token, hostId: 'saved-pc', hostName: 'Saved PC', invitationId: 'saved-invite',
+            });
+            assert(loadSavedInvitations()[0].token === token, 'Invitation was not saved locally while account was locked');
+            await accountRefresh();
+            assert(!document.getElementById('accountUnlockPanel').hidden, 'Locked account did not show its unlock prompt');
+            assert(document.getElementById('cloudInvitationList') === null,
+                'Cloud PCs still appear in the account menu');
+            const savedList = document.getElementById('savedInvitations');
+            assert(savedList.children.length === 2, 'Local and cloud PCs did not share one list');
+            assert(savedList.children[0].textContent.includes('Saved locally'),
+                'Local PC was not identified as locally saved');
+            assert(savedList.children[1].textContent.includes('Saved in cloud'),
+                'Cloud-only PC was not identified as cloud saved');
+            assert(savedList.children[1].children[0].disabled,
+                'Locked cloud-only PC should require account unlock');
+
+            document.getElementById('accountUnlockPassword').value = 'a sufficiently long account password';
+            await accountUnlock();
+            assert(stored.length === 2, 'Unlock did not sync locally saved PCs to the cloud');
+            assert(document.getElementById('accountUnlockPanel').hidden, 'Unlock prompt remained visible after login');
+            assert(savedList.children.length === 2, 'Synced PC was duplicated instead of merged');
+            assert(savedList.children[0].textContent.includes('Saved in cloud'),
+                'Synced local PC was not marked as cloud saved');
+            const mainButton = savedList.children[0].children[0];
+            assert(!mainButton.disabled, 'Restored cloud PC remained locked');
+            form.requestSubmit = () => { submittedToken = document.getElementById('invitationInput').value; };
+            mainButton.click();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            assert(submittedToken === token, 'Synced invitation was not restored to the connect form');
+            submittedToken = '';
+            savedList.children[1].children[0].click();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            assert(submittedToken === cloudOnlyToken, 'Cloud-only invitation was not decrypted from the shared list');
+            nextSaveError = 'Cloud storage is unavailable.';
+            await saveSavedInvitation({
+                token, hostId: 'saved-pc', hostName: 'Saved PC', invitationId: 'failed-save',
+            });
+            assert(document.getElementById('accountStatus').textContent.includes('Cloud storage is unavailable.'),
+                'Cloud save failure was hidden from the user');
+        } finally {
+            window.fetch = originalFetch;
+            deriveAccountKeys = originalDeriveAccountKeys;
+            accountToken = originalAccountToken;
+            accountMasterKey = originalAccountMasterKey;
+            if (originalAccountTokenStorage === null) localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+            else localStorage.setItem(ACCOUNT_TOKEN_KEY, originalAccountTokenStorage);
+            if (originalSavedInvitations === null) localStorage.removeItem(SAVED_INVITATIONS_KEY);
+            else localStorage.setItem(SAVED_INVITATIONS_KEY, originalSavedInvitations);
+            form.requestSubmit = originalRequestSubmit;
+        }
+    });
     await test('letterbox coordinates, zoom and edge clamping', () => {
         const rect = RemoteCore.videoContentRect({ left: 10, top: 20, width: 1000, height: 1000 }, 1920, 1080);
         assert(rect.top === 238.75 && rect.height === 562.5, 'Letterbox inset is wrong');
@@ -97,11 +272,34 @@ window.addEventListener('load', async () => {
         window.dispatchEvent(new Event('blur'));
         assert(channel.messages.at(-1).type === 'release_all' && pressedKeys.size === 0 && pressedButtons.size === 0, 'Blur did not release input');
     });
-    await test('recent history removes saved passwords and escapes host labels', () => {
-        localStorage.setItem('remoteControl.recentHosts', JSON.stringify([{ address: 'x', password: 'secret', label: '<img src=x onerror=alert(1)>' }]));
-        renderRecentHosts();
-        assert(!localStorage.getItem('remoteControl.recentHosts').includes('secret'), 'Saved password retained');
-        assert(!document.getElementById('recentList').querySelector('img'), 'Host label interpreted as HTML');
+    await test('invitation validation and session-key SDP authentication', async () => {
+        const payload = {
+            version: 1, relayOrigin: location.origin, hostId: 'private-pc', invitationId: 'invite-123',
+            code: 'A'.repeat(43), serverPublicKey: 'B'.repeat(43),
+        };
+        const token = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(payload))))
+            .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+        assert(parseInvitation(token).hostId === 'private-pc', 'Invitation code was not parsed');
+        assert(parseInvitation(`${location.origin}/#invite=${token}`).invitationId === 'invite-123',
+            'Invitation link was not parsed');
+        let incompleteRejected = false;
+        try { parseInvitation(btoa(JSON.stringify({ version: 1 }))); }
+        catch { incompleteRejected = true; }
+        assert(incompleteRejected, 'Incomplete invitation accepted');
+        const key = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)))
+            .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+        const tag = await createSdpAuthenticationTag('offer', 'test-session', 'offer-sdp', key);
+        assert(tag.length === 43, 'Authentication tag has the wrong encoding');
+        assert(await verifySdpAuthenticationTag('offer', 'test-session', 'offer-sdp', tag, key),
+            'Correct SDP authentication tag was rejected');
+        assert(!await verifySdpAuthenticationTag('offer', 'test-session', 'changed-sdp', tag, key),
+            'Modified SDP passed authentication');
+    });
+    await test('invitation code and host password form the OPAQUE credential', () => {
+        const code = 'C'.repeat(43);
+        const password = 'a sufficiently long host password';
+        assert(createOpaqueCredential(code, password) === `${code}:${password}`,
+            'OPAQUE credential did not include both the invitation code and host password');
     });
     await test('disconnect removes media, timers and session identity', async () => {
         await closeWebRTCConnection();

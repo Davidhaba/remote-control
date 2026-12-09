@@ -160,7 +160,7 @@ async function accountLogin() {
     try {
         const saltResponse = await apiFetch(`/api/account/kdf-salt?email=${encodeURIComponent(email)}`);
         const saltResult = await saltResponse.json();
-        if (!saltResponse.ok) throw new Error(saltResult.error || 'Account not found.');
+        if (!saltResponse.ok) throw new Error(saltResult.error || 'Invalid email or password.');
         const keys = await deriveAccountKeys(password, saltResult.kdf_salt);
         const response = await apiFetch('/api/account/login', {
             method: 'POST',
@@ -277,6 +277,8 @@ async function accountRefresh() {
         if (loggedIn) loggedIn.hidden = true;
         if (unlockPanel) unlockPanel.hidden = true;
         if (buttonText) buttonText.textContent = 'Account';
+        cloudInvitations = [];
+        renderSavedInvitations();
         return false;
     }
     try {
@@ -308,11 +310,13 @@ async function accountRefresh() {
     } catch (error) {
         accountToken = '';
         accountMasterKey = null;
+        cloudInvitations = [];
         localStorage.removeItem(ACCOUNT_TOKEN_KEY);
         if (loggedOut) loggedOut.hidden = false;
         if (loggedIn) loggedIn.hidden = true;
         if (unlockPanel) unlockPanel.hidden = true;
         if (buttonText) buttonText.textContent = 'Account';
+        renderSavedInvitations();
         const status = document.getElementById('accountStatus');
         if (status) status.textContent = error.message || 'Could not refresh the account.';
         return false;
@@ -336,6 +340,15 @@ async function saveCloudInvitation(invitation) {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Could not save this PC to the cloud.');
+    cloudInvitations = [{
+        invitation_id: invitation.invitationId,
+        host_id: invitation.hostId,
+        host_name: invitation.hostName || invitation.hostId,
+        expires_at: invitation.expiresAtUtc || null,
+        ciphertext: encrypted.ciphertext,
+        nonce: encrypted.nonce,
+    }, ...cloudInvitations.filter(item => item.invitation_id !== invitation.invitationId)];
+    renderSavedInvitations();
     return true;
 }
 
@@ -348,68 +361,22 @@ async function removeCloudInvitation(invitationId) {
 }
 
 async function renderCloudInvitations() {
-    const container = document.getElementById('cloudInvitationList');
-    if (!container) return true;
-    container.replaceChildren();
-    if (!accountToken) return true;
+    if (!accountToken) {
+        cloudInvitations = [];
+        renderSavedInvitations();
+        return true;
+    }
     try {
         const response = await apiFetch('/api/account/invitations', { headers: accountHeaders() });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Could not load saved PCs.');
-        if (!result.invitations?.length) {
-            const empty = document.createElement('p');
-            empty.className = 'info-text subdued';
-            empty.textContent = !accountMasterKey && loadSavedInvitations().length
-                ? 'Unlock your account to sync locally saved PCs.'
-                : 'No PCs saved to this account yet.';
-            container.append(empty);
-            return true;
-        }
-        for (const item of result.invitations || []) {
-            const row = document.createElement('div');
-            row.className = 'saved-invitation';
-            const main = document.createElement('button');
-            main.type = 'button';
-            main.className = 'saved-invitation-main btn btn-ghost';
-            const name = document.createElement('span');
-            name.className = 'saved-invitation-name';
-            name.textContent = item.host_name || item.host_id;
-            const detail = document.createElement('span');
-            detail.className = 'saved-invitation-detail';
-            detail.textContent = accountMasterKey
-                ? 'Encrypted invitation available'
-                : 'Enter your account password to unlock';
-            main.append(name, detail);
-            main.disabled = !accountMasterKey;
-            main.addEventListener('click', async () => {
-                try {
-                    const token = await decryptInvitationToken(item.ciphertext, item.nonce);
-                    document.getElementById('accountModal')?.classList.remove('active');
-                    const input = document.getElementById('invitationInput');
-                    if (input) input.value = token;
-                    document.getElementById('invitationForm')?.requestSubmit();
-                } catch (error) {
-                    const status = document.getElementById('accountStatus');
-                    if (status) status.textContent = error.message;
-                }
-            });
-            const remove = document.createElement('button');
-            remove.type = 'button';
-            remove.className = 'recent-delete';
-            remove.title = 'Remove from cloud';
-            remove.setAttribute('aria-label', `Remove saved cloud PC ${item.host_name || item.host_id}`);
-            remove.innerHTML = '<i class="fa fa-trash" aria-hidden="true"></i>';
-            remove.addEventListener('click', async () => {
-                await removeCloudInvitation(item.invitation_id);
-                await renderCloudInvitations();
-            });
-            row.append(main, remove);
-            container.append(row);
-        }
+        cloudInvitations = Array.isArray(result.invitations) ? result.invitations : [];
+        renderSavedInvitations();
         return true;
     } catch (error) {
         const status = document.getElementById('accountStatus');
         if (status) status.textContent = error.message;
+        renderSavedInvitations();
         return false;
     }
 }
@@ -473,6 +440,7 @@ function removeSavedInvitation(invitationId) {
     catch (error) {
         if (window.RC_VERBOSE) console.warn('Could not remove invitation locally', error);
     }
+    cloudInvitations = cloudInvitations.filter(item => item.invitation_id !== invitationId);
     renderSavedInvitations();
     removeCloudInvitation(invitationId).catch(() => {});
 }
@@ -482,12 +450,20 @@ function renderSavedInvitations() {
     if (!container) return;
     container.replaceChildren();
     const saved = loadSavedInvitations();
-    if (!saved.length) {
+    const merged = new Map(saved.map(item => [item.invitationId, { local: item, cloud: null }]));
+    for (const item of cloudInvitations) {
+        const existing = merged.get(item.invitation_id);
+        if (existing) existing.cloud = item;
+        else merged.set(item.invitation_id, { local: null, cloud: item });
+    }
+    if (!merged.size) {
         container.hidden = true;
         return;
     }
     container.hidden = false;
-    for (const item of saved) {
+    for (const { local, cloud } of merged.values()) {
+        const invitationId = cloud?.invitation_id || local.invitationId;
+        const hostName = cloud?.host_name || local?.hostName || local?.hostId || cloud?.host_id;
         const row = document.createElement('div');
         row.className = 'saved-invitation';
         const main = document.createElement('button');
@@ -495,27 +471,48 @@ function renderSavedInvitations() {
         main.className = 'saved-invitation-main btn btn-ghost';
         const name = document.createElement('span');
         name.className = 'saved-invitation-name';
-        name.textContent = item.hostName || item.hostId;
+        name.textContent = hostName;
         const detail = document.createElement('span');
         detail.className = 'saved-invitation-detail';
-        const expires = item.expiresAtUtc ? new Date(item.expiresAtUtc) : null;
-        detail.textContent = expires && !Number.isNaN(expires.getTime())
-            ? `Saved locally · invitation ends ${expires.toLocaleString()}`
-            : `Saved locally · ${item.oneTime ? 'one-time access' : 'reusable access'}`;
+        if (cloud) {
+            detail.textContent = local
+                ? 'Saved in cloud · available on this device'
+                : accountMasterKey
+                    ? 'Saved in cloud'
+                    : 'Saved in cloud · unlock account to connect';
+        } else {
+            const expires = local.expiresAtUtc ? new Date(local.expiresAtUtc) : null;
+            detail.textContent = expires && !Number.isNaN(expires.getTime())
+                ? `Saved locally · invitation ends ${expires.toLocaleString()}`
+                : `Saved locally · ${local.oneTime ? 'one-time access' : 'reusable access'}`;
+        }
         main.append(name, detail);
-        main.addEventListener('click', () => {
-            const input = document.getElementById('invitationInput');
-            if (input) input.value = item.token;
-            const form = document.getElementById('invitationForm');
-            if (form) form.requestSubmit();
+        main.disabled = !local && !accountMasterKey;
+        main.addEventListener('click', async () => {
+            try {
+                const token = local?.token || await decryptInvitationToken(cloud.ciphertext, cloud.nonce);
+                const input = document.getElementById('invitationInput');
+                if (input) input.value = token;
+                const form = document.getElementById('invitationForm');
+                if (form) form.requestSubmit();
+            } catch (error) {
+                const status = document.getElementById('accountStatus');
+                if (status) status.textContent = error.message;
+            }
         });
         const remove = document.createElement('button');
         remove.type = 'button';
         remove.className = 'recent-delete';
-        remove.title = 'Remove saved invitation';
-        remove.setAttribute('aria-label', `Remove saved invitation for ${item.hostName || item.hostId}`);
+        remove.title = cloud ? 'Remove saved PC' : 'Remove saved invitation';
+        remove.setAttribute('aria-label', `Remove saved PC ${hostName}`);
         remove.innerHTML = '<i class="fa fa-trash" aria-hidden="true"></i>';
-        remove.addEventListener('click', () => removeSavedInvitation(item.invitationId));
+        remove.addEventListener('click', () => {
+            if (local) {
+                removeSavedInvitation(invitationId);
+                return;
+            }
+            removeCloudInvitation(invitationId).then(renderCloudInvitations);
+        });
         row.append(main, remove);
         container.append(row);
     }
@@ -559,6 +556,7 @@ const MAX_SAVED_INVITATIONS = 12;
 const ACCOUNT_TOKEN_KEY = 'remoteControl.accountToken.v1';
 let accountToken = '';
 let accountMasterKey = null;
+let cloudInvitations = [];
 let rtcSetupGeneration = 0;
 let pointerChannel = null;
 let statsTimer = null;

@@ -8,11 +8,13 @@ from pathlib import Path
 import argparse
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from urllib.request import urlopen
 import websocket
 
@@ -58,6 +60,24 @@ def stop_process(process):
         process.kill()
         process.wait(timeout=10)
 
+def ensure_opaque_helper(host_path):
+    helper = host_path.parent / 'opaque-server.exe'
+    if helper.is_file():
+        return
+    is_x86 = any(part.lower() in ('x86', 'win-x86') for part in host_path.parts)
+    target = 'i686-pc-windows-msvc' if is_x86 else 'x86_64-pc-windows-msvc'
+    source = ROOT / 'native' / 'OpaqueServer' / 'target' / target / 'release' / 'remote-control-opaque-server.exe'
+    if not source.is_file():
+        cargo = shutil.which('cargo')
+        if not cargo:
+            raise FileNotFoundError(f'Missing OPAQUE helper for {target}; build it with Rust and cargo.')
+        subprocess.run(
+            [cargo, 'build', '--locked', '--release', '--manifest-path',
+             str(ROOT / 'native' / 'OpaqueServer' / 'Cargo.toml'), '--target', target],
+            cwd=ROOT, check=True,
+        )
+    shutil.copy2(source, helper)
+
 class DevTools:
     def __init__(self, url):
         self.socket = websocket.create_connection(url, timeout=35, suppress_origin=True)
@@ -86,15 +106,36 @@ def main():
     args = parser.parse_args()
     args.host = args.host.resolve()
     assert args.host.exists(), 'Build the native host in Release first'
+    ensure_opaque_helper(args.host)
+    is_x86 = any(part.lower() in ('x86', 'win-x86') for part in args.host.parts)
+    ffmpeg_candidates = [
+        args.host.parent / 'ffmpeg.exe',
+        ROOT / 'release' / 'RemoteControlHost' / ('x86' if is_x86 else '') / 'ffmpeg.exe',
+        ROOT / 'tools' / ('ffmpeg-x86' if is_x86 else 'ffmpeg-x64') / 'bin' / 'ffmpeg.exe',
+    ]
+    ffmpeg_path = shutil.which('ffmpeg') or next(
+        (str(path) for path in ffmpeg_candidates if path.is_file()), None)
+    if not ffmpeg_path:
+        raise FileNotFoundError('The E2E test requires an FFmpeg executable matching the host architecture.')
     host_command = (['dotnet', str(args.host)] if args.host.suffix.lower() == '.dll' else [str(args.host)])
     assert CHROME.exists(), 'Set CHROME in this test to an installed Chromium browser'
     build = ROOT / '.build'
     build.mkdir(exist_ok=True)
     port, debug_port = free_port(), free_port()
     url = f'http://127.0.0.1:{port}'
+    host_id = 'integration-' + uuid.uuid4().hex
+    host_password = 'e2e connection password'
     env = dict(os.environ, PORT=str(port), HOST='127.0.0.1', RTC_ICE_SERVERS='[]',
                RTC_SECRET_KEY='local-integration-test-secret', RTC_TURN_URLS='', RTC_HOST_REGISTRATION_TOKEN='',
-               RTC_TRUST_PROXY='0', RTC_SECURE_COOKIES='0', RC_PASSWORD='local-test-password-2468', PYTHONIOENCODING='utf-8')
+               RTC_TRUST_PROXY='0', RTC_SECURE_COOKIES='0', PYTHONIOENCODING='utf-8')
+    invitation_result = subprocess.run(
+        [*host_command, '--relay', url, '--id', host_id, '--password', host_password,
+         '--test-create-invitation', '--test-no-owner-approval'],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert invitation_result.returncode == 0, invitation_result.stderr
+    invitation_code = invitation_result.stdout.strip().splitlines()[-1]
+    assert invitation_code, 'Host did not create an invitation for the integration test'
     processes = []
     logs = []
     report = {}
@@ -102,7 +143,9 @@ def main():
         with tempfile.TemporaryDirectory(prefix='e2e-', dir=build, ignore_cleanup_errors=True) as profile:
             for label, command in (
                 ('relay', [sys.executable, '-u', str(ROOT / 'web_server.py')]),
-                ('host', [*host_command, '--relay', url, '--id', 'integration-native', '--test-source', '--encoder', args.encoder]
+                ('host', [*host_command, '--relay', url, '--id', host_id, '--password', host_password,
+                          '--no-tray', '--test-source', '--encoder', args.encoder,
+                          '--ffmpeg', ffmpeg_path]
                  + (['--test-drop-every', '40'] if args.loss else []) + (['--audio'] if args.audio else [])),
                 ('chrome', [str(CHROME), '--headless=new', '--no-first-run', '--disable-background-networking',
                             '--autoplay-policy=no-user-gesture-required', f'--user-data-dir={profile}',
@@ -113,17 +156,18 @@ def main():
                 process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, creationflags=FLAGS)
                 processes.append(process)
                 if label == 'relay': wait_for(lambda: get_json(url + '/healthz'))
-                if label == 'host': wait_for(lambda: get_json(url + '/api/discover-hosts')['hosts'])
+                if label == 'host': time.sleep(2)
             target = wait_for(lambda: next((x for x in get_json(f'http://127.0.0.1:{debug_port}/json/list') if x['type'] == 'page'), None))
             dev = DevTools(target['webSocketDebuggerUrl'])
             # External fonts/icons are decorative; test with no external requests.
             dev.call('Network.enable', {})
             dev.call('Network.setBlockedURLs', {'urls': ['https://*', 'http://fonts.*']})
-            dev.call('Page.navigate', {'url': url})
+            dev.call('Page.navigate', {'url': url + '/#invite=' + invitation_code})
             wait_for(lambda: dev.js("typeof socket !== 'undefined' && socket.connected"))
+            dev.js(f"document.getElementById('hostPassword').value={json.dumps(host_password)}")
             dev.js("window.__failures=[];window.__originalFail=failWebRTCConnection;failWebRTCConnection=(...args)=>{__failures.push(args);return __originalFail(...args);}")
             dev.js("socket.on('webrtc_answer',data=>window.__answer=data.answer);true")
-            dev.js("selectedHost='integration-native'; selectedHostName='Integration'; connectToHost(selectedHost,'local-test-password-2468',selectedHostName)")
+            dev.js("document.getElementById('invitationForm').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}))")
             try:
                 wait_for(lambda: dev.js("webrtcReady && pointerChannel?.readyState === 'open'"), 25)
             except Exception:
@@ -172,7 +216,7 @@ def main():
             dev.js('disconnectAndBack()')
             wait_for(lambda: dev.js('webrtcPeer === null && activeSessionId === null'))
             time.sleep(.5)
-            dev.js("selectedHost='integration-native';connectToHost(selectedHost,'local-test-password-2468','Integration')")
+            dev.js("document.getElementById('invitationForm').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}))")
             wait_for(lambda: dev.js('webrtcReady'), 30)
             assert dev.js('activeSessionId') != old_session, 'Reconnect reused nonce'
             wait_for(lambda: dev.js('remoteVideo.videoWidth > 0'), 15)

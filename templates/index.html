@@ -66,7 +66,7 @@
                         </button>
                     </div>
                 </form>
-                <div id="savedInvitations" class="saved-invitations" aria-label="Saved invitations"></div>
+                <div id="savedInvitations" class="saved-invitations" aria-label="Saved PCs"></div>
                 <p class="info-text subdued">The password is verified by the host using OPAQUE and is not sent to the relay as plain text. The owner may still need to approve the connection.</p>
             </section>
         </main>
@@ -279,7 +279,6 @@
                     <input id="accountUnlockPassword" type="password" autocomplete="current-password" minlength="12" maxlength="128">
                     <button type="button" class="btn btn-primary" onclick="accountUnlock()">Unlock saved PCs</button>
                 </div>
-                <div id="cloudInvitationList" class="saved-invitations"></div>
                 <div class="account-actions">
                     <button type="button" class="btn btn-ghost" onclick="accountRevokeSessions()">Sign out other devices</button>
                     <button type="button" class="btn btn-ghost" onclick="accountLogout()">Sign out</button>
