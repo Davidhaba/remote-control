@@ -161,7 +161,7 @@ internal static class Program
 
 internal sealed record HostOptions
 {
-    public const string DefaultRelay = "https://remote-control-ee7w.onrender.com";
+    public const string DefaultRelay = "https://remote-control-jsz3.onrender.com/";
     public Uri Relay { get; init; } = new(DefaultRelay);
     public string Id { get; init; } = Environment.MachineName.ToLowerInvariant();
     public string Password { get; init; } = "";
@@ -178,7 +178,7 @@ internal sealed record HostOptions
     public const string Usage = """
         RemoteControlHost_win64.exe [options] (64-bit Windows)
         RemoteControlHost_win32.exe [options] (32-bit Windows, x86 folder)
-          --relay URL         Relay URL (default RELAY_URL or https://remote-control-ee7w.onrender.com)
+          --relay URL         Relay URL (default RELAY_URL or https://remote-control-jsz3.onrender.com)
           --id ID             Stable host ID (default computer name)
           --password TEXT     Host connection password (default: random 12-character password at startup)
           --debug             Detailed diagnostic file logging

@@ -18,7 +18,7 @@ The relay serves the website and exchanges invitation-authentication and WebRTC 
 
 The host targets Windows 10 or later. Releases can include x64 and x86 hosts in one archive; use the executable matching the Windows architecture. The controller needs a browser with WebRTC support.
 
-1. Open the [default relay website](https://remote-control-ee7w.onrender.com), or use a self-hosted relay.
+1. Open the [default relay website](https://remote-control-jsz3.onrender.com), or use a self-hosted relay.
 2. On the PC to control, download `RemoteControlHost.zip` from **How to start** or the [host release](https://github.com/Davidhaba/remote-control/releases/tag/latest).
 3. Extract the entire ZIP. On 64-bit Windows, run `RemoteControlHost_win64.exe` inside `RemoteControlHost`. On 32-bit Windows, open `x86` and run `RemoteControlHost_win32.exe`. Keep each host beside its matching `ffmpeg.exe` and any included DLLs; FFmpeg is required for screen capture and encoding.
 4. In the host window, note the generated connection password (or set one with `--password`). When connected to the relay, the window and tray menu show a temporary 12-digit PC ID for manual lookup. For long-term access, choose **Manage invitations** and create a one-time or reusable invitation; its link uses the host's configured relay URL, so no separate browser-page URL is needed. Share the link and password separately.
@@ -46,7 +46,7 @@ Run the downloaded executable with `--help` for usage:
 
 | Option | Purpose |
 | --- | --- |
-| `--relay URL` | Relay address. Defaults to `RELAY_URL`, or `https://remote-control-ee7w.onrender.com`. |
+| `--relay URL` | Relay address. Defaults to `RELAY_URL`, or `https://remote-control-jsz3.onrender.com`. |
 | `--id ID` | Host identifier; defaults to the computer name. |
 | `--password TEXT` | Host connection password. Defaults to a cryptographically random password generated at startup and shown in the host window. Custom passwords must be 12–128 characters and contain no control characters. |
 | `--debug` | Enable detailed diagnostic logging in log files. Without it, only startup, session status, and errors are logged. |
