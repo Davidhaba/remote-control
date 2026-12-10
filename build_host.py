@@ -303,7 +303,7 @@ def main():
             'Python and a separate .NET installation are not required.\n'
             'Default relay: https://remote-control-ee7w.onrender.com\n'
             'The host window opens automatically and shows the connection password. Share it separately from invitation links.\n'
-            'Use --password TEXT to set a custom connection password before startup; otherwise a new random password is generated each run.\n'
+            'Use --password TEXT to set a custom connection password before startup; otherwise a new random 12-character password is generated each run.\n'
             'The browser verifies the invitation and host password through OPAQUE; the relay does not receive the password in plain text.\n'
             'Create invitations in the host window. Each invitation asks for owner approval by default; Always allow can be selected per invitation.\n'
             'New invitations are valid for 24 hours; one-time invitations allow a 5-minute reconnect window.\n'
