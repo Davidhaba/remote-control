@@ -180,7 +180,7 @@ internal sealed record HostOptions
         RemoteControlHost_win32.exe [options] (32-bit Windows, x86 folder)
           --relay URL         Relay URL (default RELAY_URL or https://remote-control-ee7w.onrender.com)
           --id ID             Stable host ID (default computer name)
-          --password TEXT     Host connection password (default: randomly generated at startup)
+          --password TEXT     Host connection password (default: random 12-character password at startup)
           --debug             Detailed diagnostic file logging
           --no-window         Hide the host window at startup; keep the tray icon
           --no-tray           Do not show the host window or tray icon
@@ -203,7 +203,7 @@ internal sealed record HostOptions
 
     public static string GeneratePassword()
     {
-        var value = Convert.ToBase64String(RandomNumberGenerator.GetBytes(18));
+        var value = Convert.ToBase64String(RandomNumberGenerator.GetBytes(9));
         return value.TrimEnd('=').Replace('+', '-').Replace('/', '_');
     }
 

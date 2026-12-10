@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Text.Json;
 using System.Windows.Forms;
 
@@ -5,23 +6,22 @@ namespace RemoteControlHost;
 
 internal sealed class HostInvitationForm : Form
 {
+    private static readonly System.Drawing.Color Canvas = System.Drawing.Color.FromArgb(13, 19, 24);
+    private static readonly System.Drawing.Color Surface = System.Drawing.Color.FromArgb(24, 33, 40);
+    private static readonly System.Drawing.Color Foreground = System.Drawing.Color.FromArgb(235, 242, 245);
+    private static readonly System.Drawing.Color Muted = System.Drawing.Color.FromArgb(158, 174, 182);
+    private static readonly System.Drawing.Color Accent = System.Drawing.Color.FromArgb(99, 211, 177);
+    private static readonly System.Drawing.Color AccentText = System.Drawing.Color.FromArgb(12, 31, 29);
     private readonly OpaqueServerProcess opaque;
     private readonly HostOptions options;
     private readonly HostAccessIdentity identity;
-    private readonly TextBox clientOrigin = new();
-    private readonly Label clientOriginNotice = new();
-    private readonly ComboBox accessMode = new();
-    private readonly CheckBox createRequireApproval = new();
-    private readonly CheckBox selectedRequireApproval = new();
     private readonly ListView invitations = new();
-    private readonly TextBox code = new();
-    private readonly TextBox link = new();
     private readonly Label status = new();
+    private readonly Label selectedSummary = new();
     private readonly Button createButton = new();
-    private readonly Button copyCodeButton = new();
-    private readonly Button copyLinkButton = new();
+    private readonly Button viewButton = new();
+    private readonly Button editButton = new();
     private readonly Button revokeButton = new();
-    private bool syncingApprovalSetting;
     private readonly System.Windows.Forms.Timer refreshTimer = new() { Interval = 1000 };
     private IReadOnlyList<HostInvitation> entries = [];
 
@@ -32,8 +32,11 @@ internal sealed class HostInvitationForm : Form
         this.identity = identity;
         Text = "Manage remote access invitations";
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new System.Drawing.Size(760, 700);
-        Size = new System.Drawing.Size(920, 800);
+        MinimumSize = new System.Drawing.Size(760, 560);
+        Size = new System.Drawing.Size(940, 650);
+        Font = new System.Drawing.Font("Segoe UI", 9.5f);
+        BackColor = Canvas;
+        ForeColor = Foreground;
         BuildControls();
         Load += LoadAsync;
         var refreshCount = 0;
@@ -53,129 +56,135 @@ internal sealed class HostInvitationForm : Form
         var root = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(16),
+            Padding = new Padding(22),
             ColumnCount = 1,
             RowCount = 5,
+            BackColor = Canvas,
         };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 60));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         Controls.Add(root);
 
-        var originPanel = new TableLayoutPanel { Dock = DockStyle.Top, ColumnCount = 2, RowCount = 2, AutoSize = true };
-        originPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        originPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        originPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        originPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        originPanel.Controls.Add(new Label
+        var header = new TableLayoutPanel
         {
-            Text = "Trusted client page origin:",
+            Dock = DockStyle.Top,
             AutoSize = true,
-            Anchor = AnchorStyles.Left,
-            Margin = new Padding(3, 8, 10, 8),
-        }, 0, 0);
-        clientOrigin.Dock = DockStyle.Top;
-        clientOrigin.PlaceholderText = "https://client.example.com or http://127.0.0.1:5000";
-        clientOrigin.TextChanged += (_, _) =>
-        {
-            UpdateClientOriginNotice();
-            ShowSelectedInvitation();
+            ColumnCount = 1,
+            RowCount = 2,
+            BackColor = Canvas,
+            Margin = new Padding(0, 0, 0, 16),
         };
-        originPanel.Controls.Add(clientOrigin, 1, 0);
-        clientOriginNotice.AutoSize = true;
-        clientOriginNotice.ForeColor = System.Drawing.Color.DarkGoldenrod;
-        clientOriginNotice.Margin = new Padding(3, 0, 3, 6);
-        clientOriginNotice.Visible = false;
-        originPanel.Controls.Add(clientOriginNotice, 1, 1);
-        root.Controls.Add(originPanel, 0, 0);
+        header.Controls.Add(new Label
+        {
+            Text = "Invitations",
+            AutoSize = true,
+            Font = new Font(Font.FontFamily, 21, FontStyle.Bold),
+            ForeColor = Foreground,
+            Margin = new Padding(0, 0, 0, 3),
+        }, 0, 0);
+        header.Controls.Add(new Label
+        {
+            Text = "Create private access, copy a relay link, and manage active invitations.",
+            AutoSize = true,
+            ForeColor = Muted,
+            Margin = new Padding(0),
+        }, 0, 1);
+        root.Controls.Add(header, 0, 0);
 
-        var createPanel = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = true };
-        accessMode.DropDownStyle = ComboBoxStyle.DropDownList;
-        accessMode.Items.AddRange(["One-time (5-minute reconnect window)", "Reusable until revoked"]);
-        accessMode.SelectedIndex = 0;
-        accessMode.Width = 255;
+        var actions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            WrapContents = true,
+            BackColor = Canvas,
+            Margin = new Padding(0, 0, 0, 10),
+        };
         createButton.Text = "Create invitation";
-        createButton.AutoSize = true;
+        StyleButton(createButton, primary: true);
         createButton.Click += CreateInvitation;
-        createRequireApproval.Text = "Ask before each connection";
-        createRequireApproval.Checked = true;
-        createRequireApproval.AutoSize = true;
-        createRequireApproval.Margin = new Padding(6, 8, 6, 3);
-        createPanel.Controls.Add(accessMode);
-        createPanel.Controls.Add(createRequireApproval);
-        createPanel.Controls.Add(createButton);
-        root.Controls.Add(createPanel, 0, 1);
+        actions.Controls.Add(createButton);
+        actions.Controls.Add(new Label
+        {
+            Text = "Select an invitation to view its link or change its approval setting.",
+            AutoSize = true,
+            ForeColor = Muted,
+            Margin = new Padding(8, 10, 0, 0),
+        });
+        root.Controls.Add(actions, 0, 1);
 
         invitations.Dock = DockStyle.Fill;
         invitations.View = View.Details;
         invitations.FullRowSelect = true;
         invitations.MultiSelect = false;
         invitations.HideSelection = false;
-        invitations.Columns.Add("Created", 150);
-        invitations.Columns.Add("Accept by (UTC)", 170);
-        invitations.Columns.Add("Access", 110);
-        invitations.Columns.Add("Approval", 130);
+        invitations.BorderStyle = BorderStyle.None;
+        invitations.BackColor = Surface;
+        invitations.ForeColor = Foreground;
+        invitations.Font = Font;
+        invitations.Columns.Add("Created", 145);
+        invitations.Columns.Add("Expires", 145);
+        invitations.Columns.Add("Access", 105);
+        invitations.Columns.Add("Approval", 105);
         invitations.Columns.Add("Status", 300);
         invitations.SelectedIndexChanged += (_, _) => ShowSelectedInvitation();
+        invitations.DoubleClick += (_, _) => ShowInvitationDetails();
+        invitations.Resize += (_, _) => ResizeInvitationColumns();
         root.Controls.Add(invitations, 0, 2);
+
+        var selectedActions = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 4,
+            RowCount = 1,
+            Padding = new Padding(12),
+            BackColor = Surface,
+            Margin = new Padding(0, 12, 0, 0),
+        };
+        selectedActions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        selectedActions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        selectedActions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        selectedActions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        selectedActions.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        selectedSummary.Text = "Select an invitation to view or edit it.";
+        selectedSummary.AutoSize = false;
+        selectedSummary.Dock = DockStyle.Fill;
+        selectedSummary.AutoEllipsis = true;
+        selectedSummary.ForeColor = Muted;
+        selectedSummary.Margin = new Padding(0, 0, 10, 0);
+        selectedActions.Controls.Add(selectedSummary, 0, 0);
+
+        viewButton.Text = "View code & link";
+        StyleButton(viewButton, primary: false);
+        viewButton.Enabled = false;
+        viewButton.Click += (_, _) => ShowInvitationDetails();
+        editButton.Text = "Edit settings";
+        StyleButton(editButton, primary: false);
+        editButton.Enabled = false;
+        editButton.Click += EditSelectedInvitation;
+        revokeButton.Text = "Revoke";
+        StyleButton(revokeButton, primary: false);
+        revokeButton.Enabled = false;
+        revokeButton.BackColor = Color.FromArgb(78, 36, 39);
+        revokeButton.ForeColor = Color.FromArgb(255, 220, 220);
+        revokeButton.Click += RevokeInvitation;
+        selectedActions.Controls.Add(viewButton, 1, 0);
+        selectedActions.Controls.Add(editButton, 2, 0);
+        selectedActions.Controls.Add(revokeButton, 3, 0);
+        root.Controls.Add(selectedActions, 0, 3);
 
         status.AutoSize = true;
         status.Dock = DockStyle.Fill;
-        status.Padding = new Padding(3, 6, 3, 6);
-        status.Text = "Invitations expire 24 hours after creation unless revoked sooner.";
-        root.Controls.Add(status, 0, 3);
-
-        var details = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 3,
-            RowCount = 6,
-            AutoSize = false,
-        };
-        details.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        details.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        details.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        details.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        details.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
-        details.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        details.RowStyles.Add(new RowStyle(SizeType.Absolute, 128));
-        details.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        details.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        AddDetailLabel(details, "Invitation code", 0);
-        code.Multiline = true;
-        code.ReadOnly = true;
-        code.WordWrap = true;
-        code.Dock = DockStyle.Fill;
-        code.ScrollBars = ScrollBars.Vertical;
-        details.Controls.Add(code, 1, 1);
-        copyCodeButton.Text = "Copy code";
-        copyCodeButton.AutoSize = true;
-        copyCodeButton.Click += (_, _) => CopyValue(code.Text);
-        details.Controls.Add(copyCodeButton, 2, 1);
-        AddDetailLabel(details, "Invitation link", 2);
-        link.Multiline = true;
-        link.ReadOnly = true;
-        link.WordWrap = true;
-        link.Dock = DockStyle.Fill;
-        link.ScrollBars = ScrollBars.Vertical;
-        details.Controls.Add(link, 1, 3);
-        copyLinkButton.Text = "Copy link";
-        copyLinkButton.AutoSize = true;
-        copyLinkButton.Click += (_, _) => CopyValue(link.Text);
-        details.Controls.Add(copyLinkButton, 2, 3);
-        revokeButton.Text = "Revoke selected invitation";
-        revokeButton.AutoSize = true;
-        revokeButton.Click += RevokeInvitation;
-        details.Controls.Add(revokeButton, 0, 4);
-        selectedRequireApproval.Text = "Ask before each connection for this invitation";
-        selectedRequireApproval.AutoSize = true;
-        selectedRequireApproval.Enabled = false;
-        selectedRequireApproval.CheckedChanged += ChangeSelectedApproval;
-        details.Controls.Add(selectedRequireApproval, 0, 5);
-        details.SetColumnSpan(selectedRequireApproval, 3);
-        root.Controls.Add(details, 0, 4);
+        status.Padding = new Padding(10, 7, 10, 7);
+        status.BackColor = Surface;
+        status.ForeColor = Muted;
+        status.Margin = new Padding(0, 8, 0, 0);
+        status.Text = "Create an invitation to get a relay link and shareable code.";
+        root.Controls.Add(status, 0, 4);
     }
 
     private static void AddDetailLabel(TableLayoutPanel panel, string text, int row)
@@ -185,15 +194,50 @@ internal sealed class HostInvitationForm : Form
             Text = text + ":",
             AutoSize = true,
             Anchor = AnchorStyles.Left,
-            Margin = new Padding(3, 7, 10, 3),
+            ForeColor = Muted,
+            Font = new Font("Segoe UI", 9, FontStyle.Bold),
+            Margin = new Padding(0, 7, 10, 3),
         }, 0, row);
+    }
+
+    private static void StyleInput(Control input)
+    {
+        input.BackColor = Canvas;
+        input.ForeColor = Foreground;
+        input.Font = new Font("Segoe UI", 9.5f);
+        if (input is TextBox textBox)
+            textBox.BorderStyle = BorderStyle.FixedSingle;
+    }
+
+    private static void StyleButton(Button button, bool primary)
+    {
+        button.AutoSize = true;
+        button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        button.MinimumSize = new Size(108, 36);
+        button.Padding = new Padding(10, 4, 10, 4);
+        button.Margin = new Padding(0, 0, 8, 0);
+        button.FlatStyle = FlatStyle.Flat;
+        button.FlatAppearance.BorderSize = primary ? 0 : 1;
+        button.FlatAppearance.BorderColor = Color.FromArgb(63, 81, 89);
+        button.BackColor = primary ? Accent : Color.FromArgb(34, 46, 54);
+        button.ForeColor = primary ? AccentText : Foreground;
+        button.Font = new Font("Segoe UI", 9, FontStyle.Bold);
+        button.Cursor = Cursors.Hand;
+    }
+
+    private void ResizeInvitationColumns()
+    {
+        if (invitations.Columns.Count < 5) return;
+        var fixedWidth = 0;
+        for (var index = 0; index < 4; index++)
+            fixedWidth += invitations.Columns[index].Width;
+        invitations.Columns[4].Width = Math.Max(180, invitations.ClientSize.Width - fixedWidth - 4);
     }
 
     private async void LoadAsync(object? sender, EventArgs e)
     {
         try
         {
-            clientOrigin.Text = await HostAccessStore.GetClientOriginAsync(opaque);
             await ReloadInvitationsAsync();
             refreshTimer.Start();
         }
@@ -205,20 +249,14 @@ internal sealed class HostInvitationForm : Form
 
     private async void CreateInvitation(object? sender, EventArgs e)
     {
-        if (!TryGetClientOrigin(out var origin))
-        {
-            status.Text = IsNonLoopbackHttpOrigin(clientOrigin.Text)
-                ? "HTTP is allowed only for localhost. Use HTTPS for a LAN client, or http://127.0.0.1:5000 for local testing."
-                : "Enter a valid HTTPS origin, or an HTTP localhost origin, for the trusted browser client.";
-            clientOrigin.Focus();
-            return;
-        }
+        using var dialog = new InvitationCreateDialog();
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+
         createButton.Enabled = false;
         try
         {
-            await HostAccessStore.SetClientOriginAsync(opaque, origin);
             var invitation = await HostAccessStore.CreateInvitationAsync(
-                opaque, accessMode.SelectedIndex == 0, createRequireApproval.Checked, options.Password);
+                opaque, dialog.OneTime, dialog.RequireOwnerApproval, options.Password);
             await ReloadInvitationsAsync(invitation.Id);
             status.Text = "Invitation created. Share the link or complete code only with the intended person.";
         }
@@ -247,19 +285,24 @@ internal sealed class HostInvitationForm : Form
         {
             ShowError("Could not revoke the invitation.", ex);
         }
-        finally { revokeButton.Enabled = true; }
+        finally { ShowSelectedInvitation(); }
     }
 
-    private async void ChangeSelectedApproval(object? sender, EventArgs e)
+    private async void EditSelectedInvitation(object? sender, EventArgs e)
     {
-        if (syncingApprovalSetting || SelectedInvitation() is not { } invitation) return;
-        selectedRequireApproval.Enabled = false;
+        if (SelectedInvitation() is not { Revoked: false } invitation) return;
+        using var dialog = new InvitationEditDialog(invitation);
+        if (dialog.ShowDialog(this) != DialogResult.OK
+            || dialog.RequireOwnerApproval == invitation.RequireOwnerApproval)
+            return;
+
+        editButton.Enabled = false;
         try
         {
             await HostAccessStore.SetInvitationApprovalRequiredAsync(
-                opaque, invitation.Id, selectedRequireApproval.Checked);
+                opaque, invitation.Id, dialog.RequireOwnerApproval);
             await ReloadInvitationsAsync(invitation.Id);
-            status.Text = selectedRequireApproval.Checked
+            status.Text = dialog.RequireOwnerApproval
                 ? "The host will ask before each connection using this invitation."
                 : "Owner approval is disabled for this invitation; its password is still required.";
         }
@@ -268,6 +311,7 @@ internal sealed class HostInvitationForm : Form
             ShowError("Could not update invitation approval settings.", ex);
             await ReloadInvitationsAsync(invitation.Id);
         }
+        finally { ShowSelectedInvitation(); }
     }
 
     private async Task ReloadInvitationsAsync(string? selectInvitationId = null)
@@ -361,7 +405,7 @@ internal sealed class HostInvitationForm : Form
     private static ListViewItem CreateInvitationRow(HostInvitation invitation)
     {
         var item = new ListViewItem(invitation.CreatedAtUtc.ToLocalTime().ToString("g")) { Tag = invitation };
-        item.SubItems.Add(invitation.ExpiresAtUtc.ToString("yyyy-MM-dd HH:mm:ss"));
+        item.SubItems.Add(invitation.ExpiresAtUtc.ToLocalTime().ToString("g"));
         item.SubItems.Add(invitation.OneTime ? "One-time" : "Reusable");
         item.SubItems.Add("");
         item.SubItems.Add("");
@@ -400,34 +444,31 @@ internal sealed class HostInvitationForm : Form
     private void ShowSelectedInvitation()
     {
         var invitation = SelectedInvitation();
-        var originValid = TryGetClientOrigin(out var origin);
-        var invitationCode = invitation is null ? "" : BuildToken(options, identity, invitation);
-        var invitationLink = invitation is null || !originValid ? "" : $"{origin}/#invite={invitationCode}";
-        if (code.Text != invitationCode)
-            code.Text = invitationCode;
-        if (link.Text != invitationLink)
-            link.Text = invitationLink;
-        copyCodeButton.Enabled = invitation is not null;
-        copyLinkButton.Enabled = invitation is not null && originValid;
-        revokeButton.Enabled = invitation is { Revoked: false };
-        syncingApprovalSetting = true;
-        selectedRequireApproval.Checked = invitation?.RequireOwnerApproval ?? false;
-        selectedRequireApproval.Enabled = invitation is { Revoked: false };
-        syncingApprovalSetting = false;
-    }
-
-    private void UpdateClientOriginNotice()
-    {
-        if (Uri.TryCreate(clientOrigin.Text.Trim(), UriKind.Absolute, out var uri)
-            && uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
+        if (invitation is null)
         {
-            clientOriginNotice.Text = uri.IsLoopback
-                ? "HTTP loopback is local to this PC; it is suitable for local testing."
-                : "HTTP for LAN addresses is unencrypted and not allowed. Use HTTPS for this client origin.";
-            clientOriginNotice.Visible = true;
+            selectedSummary.Text = "Select an invitation to view or edit it.";
+            viewButton.Enabled = false;
+            editButton.Enabled = false;
+            revokeButton.Enabled = false;
             return;
         }
-        clientOriginNotice.Visible = false;
+
+        var access = invitation.OneTime ? "One-time" : "Reusable";
+        var approval = invitation.RequireOwnerApproval ? "Approval required" : "Approval disabled";
+        selectedSummary.Text = $"{access} · {approval} · {StatusFor(invitation)}";
+        viewButton.Enabled = true;
+        editButton.Enabled = !invitation.Revoked;
+        revokeButton.Enabled = !invitation.Revoked;
+    }
+
+    private void ShowInvitationDetails()
+    {
+        if (SelectedInvitation() is not { } invitation) return;
+        var invitationCode = BuildToken(options, identity, invitation);
+        var relayOrigin = options.Relay.GetLeftPart(UriPartial.Authority).TrimEnd('/');
+        var invitationLink = $"{relayOrigin}/#invite={invitationCode}";
+        using var dialog = new InvitationDetailsDialog(invitationCode, invitationLink);
+        dialog.ShowDialog(this);
     }
 
     internal static string BuildToken(HostOptions options, HostAccessIdentity identity, HostInvitation invitation)
@@ -448,44 +489,305 @@ internal sealed class HostInvitationForm : Form
         return Convert.ToBase64String(payload).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     }
 
-    private bool TryGetClientOrigin(out string origin)
-    {
-        origin = "";
-        var value = clientOrigin.Text.Trim();
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)
-            || uri.Scheme is not ("https" or "http")
-            || (uri.Scheme == "http" && !uri.IsLoopback)
-            || !string.IsNullOrEmpty(uri.UserInfo)
-            || uri.AbsolutePath is not ("" or "/")
-            || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
-            return false;
-        origin = uri.GetLeftPart(UriPartial.Authority).TrimEnd('/');
-        return true;
-    }
-
-    private static bool IsNonLoopbackHttpOrigin(string value) =>
-        Uri.TryCreate(value.Trim(), UriKind.Absolute, out var uri)
-        && uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
-        && !uri.IsLoopback;
-
-    private void CopyValue(string value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return;
-        try
-        {
-            Clipboard.SetText(value);
-            status.Text = "Copied to clipboard. Treat invitations as passwords and share them privately.";
-        }
-        catch (Exception ex)
-        {
-            ShowError("Could not copy the invitation.", ex);
-        }
-    }
-
     private void ShowError(string message, Exception exception)
     {
         HostLog.Error(message, exception);
         status.Text = message + " See the host log for details.";
         MessageBox.Show(this, status.Text, "Remote Control Host", MessageBoxButtons.OK, MessageBoxIcon.Error);
+    }
+
+    private static void ConfigureDialog(Form dialog, string title, Size clientSize)
+    {
+        dialog.Text = title;
+        dialog.StartPosition = FormStartPosition.CenterParent;
+        dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
+        dialog.MaximizeBox = false;
+        dialog.MinimizeBox = false;
+        dialog.ShowInTaskbar = false;
+        dialog.ClientSize = clientSize;
+        dialog.Font = new Font("Segoe UI", 9.5f);
+        dialog.BackColor = Canvas;
+        dialog.ForeColor = Foreground;
+    }
+
+    private static TableLayoutPanel CreateDialogRoot(int rows)
+    {
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            Padding = new Padding(22),
+            ColumnCount = 1,
+            RowCount = rows,
+            BackColor = Canvas,
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (var index = 0; index < rows; index++)
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        return root;
+    }
+
+    private static TableLayoutPanel CreateDialogTitle(string title, string description)
+    {
+        var header = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 2,
+            BackColor = Canvas,
+            Margin = new Padding(0, 0, 0, 14),
+        };
+        header.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        header.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        header.Controls.Add(new Label
+        {
+            Text = title,
+            AutoSize = true,
+            Font = new Font("Segoe UI", 17, FontStyle.Bold),
+            ForeColor = Foreground,
+            Margin = new Padding(0, 0, 0, 3),
+        }, 0, 0);
+        header.Controls.Add(new Label
+        {
+            Text = description,
+            AutoSize = true,
+            MaximumSize = new Size(700, 0),
+            ForeColor = Muted,
+            Margin = new Padding(0),
+        }, 0, 1);
+        return header;
+    }
+
+    private sealed class InvitationCreateDialog : Form
+    {
+        private readonly ComboBox accessMode = new();
+        private readonly CheckBox requireApproval = new();
+
+        internal bool OneTime => accessMode.SelectedIndex == 0;
+        internal bool RequireOwnerApproval => requireApproval.Checked;
+
+        internal InvitationCreateDialog()
+        {
+            ConfigureDialog(this, "Create invitation", new Size(500, 350));
+            var root = CreateDialogRoot(6);
+            root.Controls.Add(CreateDialogTitle(
+                "New invitation",
+                "Choose how long the invitation remains usable and whether connections need your approval."), 0, 0);
+
+            var modeLabel = new Label
+            {
+                Text = "Access type",
+                AutoSize = true,
+                ForeColor = Muted,
+                Font = new Font("Segoe UI", 9, FontStyle.Bold),
+                Margin = new Padding(0, 0, 0, 5),
+            };
+            root.Controls.Add(modeLabel, 0, 1);
+
+            accessMode.DropDownStyle = ComboBoxStyle.DropDownList;
+            accessMode.Items.AddRange(["One-time · 5-minute reconnect", "Reusable until revoked"]);
+            accessMode.SelectedIndex = 0;
+            accessMode.Dock = DockStyle.Top;
+            StyleInput(accessMode);
+            accessMode.Margin = new Padding(0, 0, 0, 12);
+            root.Controls.Add(accessMode, 0, 2);
+
+            requireApproval.Text = "Ask before each connection";
+            requireApproval.Checked = true;
+            requireApproval.AutoSize = true;
+            requireApproval.ForeColor = Foreground;
+            requireApproval.BackColor = Canvas;
+            requireApproval.Margin = new Padding(0, 0, 0, 10);
+            root.Controls.Add(requireApproval, 0, 3);
+
+            root.Controls.Add(new Label
+            {
+                Text = "Unused invitations expire after 24 hours. The host password is always required.",
+                AutoSize = true,
+                MaximumSize = new Size(430, 0),
+                ForeColor = Muted,
+                Margin = new Padding(0, 0, 0, 12),
+            }, 0, 4);
+
+            var buttons = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false,
+                BackColor = Canvas,
+                Margin = new Padding(0),
+            };
+            var create = new Button { Text = "Create invitation", DialogResult = DialogResult.OK };
+            StyleButton(create, primary: true);
+            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
+            StyleButton(cancel, primary: false);
+            buttons.Controls.Add(create);
+            buttons.Controls.Add(cancel);
+            root.Controls.Add(buttons, 0, 5);
+            Controls.Add(root);
+            AcceptButton = create;
+            CancelButton = cancel;
+        }
+    }
+
+    private sealed class InvitationEditDialog : Form
+    {
+        private readonly CheckBox requireApproval = new();
+
+        internal bool RequireOwnerApproval => requireApproval.Checked;
+
+        internal InvitationEditDialog(HostInvitation invitation)
+        {
+            ConfigureDialog(this, "Edit invitation settings", new Size(500, 330));
+            var root = CreateDialogRoot(6);
+            root.Controls.Add(CreateDialogTitle(
+                "Invitation settings",
+                "Update the approval policy for this invitation."), 0, 0);
+
+            root.Controls.Add(new Label
+            {
+                Text = "Access type",
+                AutoSize = true,
+                ForeColor = Muted,
+                Font = new Font("Segoe UI", 9, FontStyle.Bold),
+                Margin = new Padding(0, 0, 0, 5),
+            }, 0, 1);
+            root.Controls.Add(new Label
+            {
+                Text = invitation.OneTime ? "One-time · 5-minute reconnect" : "Reusable until revoked",
+                AutoSize = true,
+                ForeColor = Foreground,
+                BackColor = Surface,
+                Padding = new Padding(10, 8, 10, 8),
+                Margin = new Padding(0, 0, 0, 5),
+            }, 0, 2);
+            root.Controls.Add(new Label
+            {
+                Text = "Access type is fixed after creation. You can change the approval policy below.",
+                AutoSize = true,
+                MaximumSize = new Size(430, 0),
+                ForeColor = Muted,
+                Margin = new Padding(0, 0, 0, 12),
+            }, 0, 3);
+
+            requireApproval.Text = "Ask before each connection";
+            requireApproval.Checked = invitation.RequireOwnerApproval;
+            requireApproval.AutoSize = true;
+            requireApproval.ForeColor = Foreground;
+            requireApproval.BackColor = Canvas;
+            requireApproval.Margin = new Padding(0, 0, 0, 12);
+            root.Controls.Add(requireApproval, 0, 4);
+
+            var buttons = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false,
+                BackColor = Canvas,
+                Margin = new Padding(0),
+            };
+            var save = new Button { Text = "Save settings", DialogResult = DialogResult.OK };
+            StyleButton(save, primary: true);
+            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
+            StyleButton(cancel, primary: false);
+            buttons.Controls.Add(save);
+            buttons.Controls.Add(cancel);
+            root.Controls.Add(buttons, 0, 5);
+            Controls.Add(root);
+            AcceptButton = save;
+            CancelButton = cancel;
+        }
+    }
+
+    private sealed class InvitationDetailsDialog : Form
+    {
+        private readonly Label copyStatus = new();
+
+        internal InvitationDetailsDialog(string code, string link)
+        {
+            ConfigureDialog(this, "Invitation details", new Size(760, 490));
+            var root = CreateDialogRoot(7);
+            root.RowStyles[2] = new RowStyle(SizeType.Absolute, 72);
+            root.RowStyles[4] = new RowStyle(SizeType.Absolute, 92);
+            root.Controls.Add(CreateDialogTitle(
+                "Share invitation",
+                "The code and link are private credentials. Share them only with the intended person."), 0, 0);
+            AddDetailLabel(root, "Invitation code", 1);
+
+            var codeBox = new TextBox
+            {
+                Text = code,
+                Multiline = true,
+                ReadOnly = true,
+                WordWrap = true,
+                ScrollBars = ScrollBars.Vertical,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 0, 0, 10),
+            };
+            StyleInput(codeBox);
+            root.Controls.Add(codeBox, 0, 2);
+            AddDetailLabel(root, "Relay link", 3);
+
+            var linkBox = new TextBox
+            {
+                Text = link,
+                Multiline = true,
+                ReadOnly = true,
+                WordWrap = true,
+                ScrollBars = ScrollBars.Vertical,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 0, 0, 10),
+            };
+            StyleInput(linkBox);
+            root.Controls.Add(linkBox, 0, 4);
+
+            copyStatus.Text = "Treat invitations as passwords and share them privately.";
+            copyStatus.AutoSize = true;
+            copyStatus.ForeColor = Muted;
+            copyStatus.Margin = new Padding(0, 0, 0, 8);
+            root.Controls.Add(copyStatus, 0, 5);
+
+            var buttons = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false,
+                BackColor = Canvas,
+                Margin = new Padding(0),
+            };
+            var close = new Button { Text = "Close", DialogResult = DialogResult.Cancel };
+            StyleButton(close, primary: false);
+            var copyLink = new Button { Text = "Copy relay link" };
+            StyleButton(copyLink, primary: true);
+            copyLink.Click += (_, _) => CopyValue(link);
+            var copyCode = new Button { Text = "Copy code" };
+            StyleButton(copyCode, primary: false);
+            copyCode.Click += (_, _) => CopyValue(code);
+            buttons.Controls.Add(close);
+            buttons.Controls.Add(copyLink);
+            buttons.Controls.Add(copyCode);
+            root.Controls.Add(buttons, 0, 6);
+            Controls.Add(root);
+            CancelButton = close;
+        }
+
+        private void CopyValue(string value)
+        {
+            try
+            {
+                Clipboard.SetText(value);
+                copyStatus.Text = "Copied to clipboard. Share this invitation privately.";
+            }
+            catch (Exception ex)
+            {
+                HostLog.Error("Could not copy the invitation.", ex);
+                copyStatus.Text = "Could not copy. See the host log for details.";
+                MessageBox.Show(this, copyStatus.Text, "Remote Control Host",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
     }
 }

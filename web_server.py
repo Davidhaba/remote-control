@@ -12,13 +12,13 @@ if ASYNC_MODE not in ('threading', 'gevent'):
 if ASYNC_MODE == 'gevent':
     from gevent import monkey
     monkey.patch_all()
+    import gevent
 
 import base64
 import hashlib
 import hmac
 import json
 import secrets
-import sqlite3
 import threading
 import time
 import signal
@@ -26,7 +26,41 @@ from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, redirect, render_template, request, session
 from flask_socketio import SocketIO
+from dotenv import load_dotenv
+import firebase_admin
+from firebase_admin import credentials, firestore
+from firebase_admin.exceptions import FirebaseError
+from google.api_core.exceptions import AlreadyExists, Conflict, GoogleAPICallError
+from google.api_core.retry import Retry
+from google.cloud.firestore_v1 import Client as GoogleFirestoreClient
+from google.cloud.firestore_v1.base_query import FieldFilter
+from google.cloud.firestore_v1.services.firestore import client as firestore_gapic_client
+from google.cloud.firestore_v1.services.firestore.transports import FirestoreRestTransport
+from requests.exceptions import RequestException
 from werkzeug.middleware.proxy_fix import ProxyFix
+
+load_dotenv(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'),
+    override=False,
+)
+
+
+class FirestoreRestClient(GoogleFirestoreClient):
+    """Use REST because Firestore gRPC requests time out in the relay environment."""
+
+    @property
+    def _firestore_api(self):
+        if self._firestore_api_internal is None:
+            self._transport = FirestoreRestTransport(
+                host=self._target,
+                credentials=self._credentials,
+                client_info=self._client_info,
+            )
+            self._firestore_api_internal = firestore_gapic_client.FirestoreClient(
+                transport=self._transport,
+                client_info=self._client_info,
+            )
+        return self._firestore_api_internal
 
 
 DEFAULT_ICE_SERVERS = [
@@ -136,6 +170,7 @@ app.config.update(
     TURN_PASSWORD=os.environ.get('RTC_TURN_PASSWORD', ''),
     TURN_SHARED_SECRET=os.environ.get('RTC_TURN_SHARED_SECRET', ''),
     HOST_REGISTRATION_TOKEN=os.environ.get('RTC_HOST_REGISTRATION_TOKEN', ''),
+    FIREBASE_SERVICE_ACCOUNT_FILE=os.environ.get('FIREBASE_SERVICE_ACCOUNT_FILE', '').strip(),
     # "latest" and "certificate" are explicit GitHub release tags. Keep these
     # separate: /releases/latest/download could select the certificate-only release.
     HOST_DOWNLOAD_URL=_download_url('RTC_HOST_DOWNLOAD_URL',
@@ -146,53 +181,108 @@ app.config.update(
 if os.environ.get('RTC_TRUST_PROXY') == '1':
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
-ACCOUNT_DB = os.environ.get('RTC_ACCOUNT_DB', '').strip() or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), 'remote-control-accounts.sqlite3')
+_FIREBASE_APP = None
+_FIRESTORE_DB = None
+_FIRESTORE_LOCK = threading.RLock()
+_FIREBASE_STORAGE_ERRORS = (FirebaseError, GoogleAPICallError, RequestException)
+_FIRESTORE_RPC_TIMEOUT_SECONDS = 5
+_FIRESTORE_RETRY = Retry(deadline=_FIRESTORE_RPC_TIMEOUT_SECONDS)
 
 
-def _account_db():
-    connection = sqlite3.connect(ACCOUNT_DB, timeout=5)
-    connection.row_factory = sqlite3.Row
-    connection.execute('PRAGMA foreign_keys=ON')
-    connection.execute('PRAGMA busy_timeout=5000')
-    return connection
+class AccountStorageUnavailable(RuntimeError):
+    pass
 
 
-def _init_account_db():
-    os.makedirs(os.path.dirname(os.path.abspath(ACCOUNT_DB)), exist_ok=True)
-    with _account_db() as connection:
-        connection.executescript("""
-        CREATE TABLE IF NOT EXISTS accounts (
-            id TEXT PRIMARY KEY,
-            email TEXT NOT NULL UNIQUE,
-            password_verifier TEXT NOT NULL,
-            kdf_salt TEXT NOT NULL,
-            created_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS account_sessions (
-            token_hash TEXT PRIMARY KEY,
-            account_id TEXT NOT NULL,
-            expires_at REAL NOT NULL,
-            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS saved_invitations (
-            account_id TEXT NOT NULL,
-            invitation_id TEXT NOT NULL,
-            host_id TEXT NOT NULL,
-            host_name TEXT NOT NULL,
-            expires_at TEXT,
-            ciphertext TEXT NOT NULL,
-            nonce TEXT NOT NULL,
-            updated_at REAL NOT NULL,
-            PRIMARY KEY(account_id, invitation_id),
-            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS account_sessions_expiry
-            ON account_sessions(expires_at);
-        """)
+def _firestore_admin_credential():
+    credential_file = app.config['FIREBASE_SERVICE_ACCOUNT_FILE']
+    if credential_file:
+        if not os.path.isfile(credential_file):
+            raise AccountStorageUnavailable(
+                'Firestore Admin SDK key file is missing; check FIREBASE_SERVICE_ACCOUNT_FILE.')
+        return credentials.Certificate(credential_file)
+
+    service_account_json = os.environ.get('FIREBASE_SERVICE_ACCOUNT_JSON', '').strip()
+    if service_account_json:
+        try:
+            service_accounts = json.loads(service_account_json)
+        except ValueError as exc:
+            raise AccountStorageUnavailable(
+                'FIREBASE_SERVICE_ACCOUNT_JSON must contain a JSON array with one service account.') from exc
+        if (not isinstance(service_accounts, list) or len(service_accounts) != 1
+                or not isinstance(service_accounts[0], dict)):
+            raise AccountStorageUnavailable(
+                'FIREBASE_SERVICE_ACCOUNT_JSON must contain a JSON array with one service-account object.')
+        return credentials.Certificate(service_accounts[0])
+
+    raise AccountStorageUnavailable(
+        'Firestore Admin SDK credentials are missing; configure FIREBASE_SERVICE_ACCOUNT_JSON in .env.')
 
 
-_init_account_db()
+class AccountAlreadyExists(Exception):
+    pass
+
+
+def _firestore_db():
+    global _FIREBASE_APP, _FIRESTORE_DB
+    if _FIRESTORE_DB is not None:
+        return _FIRESTORE_DB
+    with _FIRESTORE_LOCK:
+        if _FIRESTORE_DB is not None:
+            return _FIRESTORE_DB
+        try:
+            credential = _firestore_admin_credential()
+            try:
+                _FIREBASE_APP = firebase_admin.get_app('remote-control')
+            except ValueError:
+                _FIREBASE_APP = firebase_admin.initialize_app(
+                    credential, name='remote-control')
+            _FIRESTORE_DB = FirestoreRestClient(
+                project=credential.project_id,
+                credentials=credential.get_credential(),
+            )
+        except (ValueError, FirebaseError, GoogleAPICallError, OSError) as exc:
+            app.logger.error('Firestore initialization failed (%s)', type(exc).__name__)
+            raise AccountStorageUnavailable('Could not initialize Firestore account storage.') from exc
+    return _FIRESTORE_DB
+
+
+def _firebase_document_id(value):
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+def _firestore_account_ref(account_id):
+    return _firestore_db().collection('accounts').document(account_id)
+
+
+def _firestore_email_ref(email):
+    return _firestore_db().collection('account_email_index').document(
+        _firebase_document_id(email.strip().lower()))
+
+
+def _firestore_session_ref(token_hash):
+    return _firestore_db().collection('account_sessions').document(token_hash)
+
+
+def _firestore_call_options():
+    return {'timeout': _FIRESTORE_RPC_TIMEOUT_SECONDS, 'retry': _FIRESTORE_RETRY}
+
+
+def _firestore_call(operation, *args, **kwargs):
+    return operation(*args, **kwargs)
+
+
+def _firestore_stream(query):
+    return _firestore_call(lambda: list(query.stream(**_firestore_call_options())))
+
+
+def _firebase_exception_response(exc):
+    app.logger.error('Firestore account request failed (%s)', type(exc).__name__)
+    return jsonify(error='Firestore account storage is temporarily unavailable.'), 503
+
+
+app.register_error_handler(AccountStorageUnavailable, _firebase_exception_response)
+for _firebase_exception_type in _FIREBASE_STORAGE_ERRORS:
+    app.register_error_handler(_firebase_exception_type, _firebase_exception_response)
 
 
 def _b64_random(bytes_count=32):
@@ -208,16 +298,33 @@ def _account_from_request():
         return None
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     now = time.time()
-    with _account_db() as connection:
-        row = connection.execute("""
-            SELECT a.id, a.email, a.kdf_salt
-            FROM account_sessions s
-            JOIN accounts a ON a.id=s.account_id
-            WHERE s.token_hash=? AND s.expires_at>?
-        """, (token_hash, now)).fetchone()
-    if not row:
+    session_ref = _firestore_session_ref(token_hash)
+    session_snapshot = _firestore_call(session_ref.get, **_firestore_call_options())
+    session_data = session_snapshot.to_dict() if session_snapshot.exists else None
+    if not session_data or not isinstance(session_data.get('expires_at'), (int, float)):
         return None
-    return {'id': row['id'], 'email': row['email'], 'kdf_salt': row['kdf_salt']}
+    if session_data['expires_at'] <= now:
+        _firestore_call(session_ref.delete, **_firestore_call_options())
+        return None
+    account_id = session_data.get('account_id')
+    email = session_data.get('email')
+    kdf_salt = session_data.get('kdf_salt')
+    if not (isinstance(account_id, str) and account_id
+            and _valid_account_email(email)
+            and isinstance(kdf_salt, str) and 16 <= len(kdf_salt) <= 128):
+        account_ref = _firestore_account_ref(account_id or '')
+        account_snapshot = _firestore_call(account_ref.get, **_firestore_call_options())
+        account_data = account_snapshot.to_dict() if account_snapshot.exists else None
+        if not account_data:
+            _firestore_call(session_ref.delete, **_firestore_call_options())
+            return None
+        email = account_data['email']
+        kdf_salt = account_data['kdf_salt']
+    return {
+        'id': account_id,
+        'email': email,
+        'kdf_salt': kdf_salt,
+    }
 
 socketio = SocketIO(
     app, async_mode=ASYNC_MODE, logger=False, engineio_logger=False,
@@ -417,6 +524,57 @@ def _account_attempt_allowed(email):
         return True
 
 
+def _account_by_email(email):
+    email_ref = _firestore_email_ref(email)
+    email_snapshot = _firestore_call(email_ref.get, **_firestore_call_options())
+    if not email_snapshot.exists:
+        return None
+    email_data = email_snapshot.to_dict() or {}
+    account_id = email_data.get('account_id')
+    if not isinstance(account_id, str) or not account_id:
+        return None
+    email_value = email_data.get('email')
+    password_verifier = email_data.get('password_verifier')
+    kdf_salt = email_data.get('kdf_salt')
+    if (_valid_account_email(email_value) and _valid_verifier(password_verifier)
+            and isinstance(kdf_salt, str) and 16 <= len(kdf_salt) <= 128):
+        return {
+            'id': account_id,
+            'email': email_value,
+            'password_verifier': password_verifier,
+            'kdf_salt': kdf_salt,
+        }
+    account_snapshot = _firestore_call(
+        _firestore_account_ref(account_id).get, **_firestore_call_options())
+    if not account_snapshot.exists:
+        return None
+    account = account_snapshot.to_dict() or {}
+    account['id'] = account_id
+    return account
+
+
+def _create_account_session(account):
+    token = _b64_random(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    _firestore_call(_firestore_session_ref(token_hash).create, {
+        'account_id': account['id'],
+        'email': account['email'],
+        'kdf_salt': account['kdf_salt'],
+        'expires_at': time.time() + 30 * 24 * 60 * 60,
+    }, **_firestore_call_options())
+    return token
+
+
+def _delete_firestore_refs(references):
+    references = list(references)
+    database = _firestore_db()
+    for offset in range(0, len(references), 400):
+        batch = database.batch()
+        for reference in references[offset:offset + 400]:
+            batch.delete(reference)
+        _firestore_call(batch.commit, **_firestore_call_options())
+
+
 @app.post('/api/account/register')
 def account_register():
     data = request.get_json(silent=True)
@@ -434,19 +592,37 @@ def account_register():
     if not _account_attempt_allowed(email):
         return jsonify(error='Too many account attempts. Wait fifteen minutes.'), 429
     account_id = _b64_random(24)
+    now = time.time()
+    email_ref = _firestore_email_ref(email)
+    account_ref = _firestore_account_ref(account_id)
     token = _b64_random(32)
     token_hash = hashlib.sha256(token.encode()).hexdigest()
-    now = time.time()
+    session_ref = _firestore_session_ref(token_hash)
+    batch = _firestore_db().batch()
+    batch.create(email_ref, {
+        'account_id': account_id,
+        'email': email,
+        'password_verifier': password_verifier.lower(),
+        'kdf_salt': kdf_salt,
+    })
+    batch.create(account_ref, {
+        'email': email,
+        'password_verifier': password_verifier.lower(),
+        'kdf_salt': kdf_salt,
+        'created_at': now,
+    })
+    batch.create(session_ref, {
+        'account_id': account_id,
+        'email': email,
+        'kdf_salt': kdf_salt,
+        'expires_at': now + 30 * 24 * 60 * 60,
+    })
     try:
-        with _account_db() as connection:
-            connection.execute(
-                'INSERT INTO accounts(id,email,password_verifier,kdf_salt,created_at) VALUES(?,?,?,?,?)',
-                (account_id, email, password_verifier.lower(), kdf_salt, now))
-            connection.execute(
-                'INSERT INTO account_sessions(token_hash,account_id,expires_at) VALUES(?,?,?)',
-                (token_hash, account_id, now + 30 * 24 * 60 * 60))
-    except sqlite3.IntegrityError:
+        _firestore_call(batch.commit, **_firestore_call_options())
+    except (AlreadyExists, Conflict):
         return jsonify(error='An account already exists for this email'), 409
+    except _FIREBASE_STORAGE_ERRORS:
+        raise
     session['rtc_account_token'] = token
     return jsonify(status='registered', account={'id': account_id, 'email': email},
                    kdf_salt=kdf_salt, account_token=token)
@@ -457,13 +633,10 @@ def account_kdf_salt():
     email = request.args.get('email', '').strip().lower()
     if not _valid_account_email(email):
         return jsonify(error='Account not found'), 404
-    with _account_db() as connection:
-        row = connection.execute(
-            'SELECT kdf_salt FROM accounts WHERE email=?', (email,)
-        ).fetchone()
-    if not row:
+    account = _account_by_email(email)
+    if not account:
         return jsonify(error='Invalid email or password'), 404
-    return jsonify(kdf_salt=row['kdf_salt'])
+    return jsonify(kdf_salt=account['kdf_salt'])
 
 
 @app.post('/api/account/login')
@@ -477,23 +650,14 @@ def account_login():
         return jsonify(error='Invalid email or password'), 401
     if not _account_attempt_allowed(email):
         return jsonify(error='Too many account attempts. Wait fifteen minutes.'), 429
-    with _account_db() as connection:
-        row = connection.execute(
-            'SELECT id,kdf_salt,password_verifier FROM accounts WHERE email=?', (email,)
-        ).fetchone()
-    if not row or not hmac.compare_digest(row['password_verifier'], password_verifier.lower()):
+    account = _account_by_email(email)
+    if not account or not hmac.compare_digest(
+            account['password_verifier'], password_verifier.lower()):
         return jsonify(error='Invalid email or password'), 401
-    token = _b64_random(32)
-    token_hash = hashlib.sha256(token.encode()).hexdigest()
-    now = time.time()
-    with _account_db() as connection:
-        connection.execute('DELETE FROM account_sessions WHERE expires_at<=?', (now,))
-        connection.execute(
-            'INSERT INTO account_sessions(token_hash,account_id,expires_at) VALUES(?,?,?)',
-            (token_hash, row['id'], now + 30 * 24 * 60 * 60))
+    token = _create_account_session(account)
     session['rtc_account_token'] = token
-    return jsonify(status='logged_in', account={'id': row['id'], 'email': email},
-                   kdf_salt=row['kdf_salt'], account_token=token)
+    return jsonify(status='logged_in', account={'id': account['id'], 'email': email},
+                   kdf_salt=account['kdf_salt'], account_token=token)
 
 
 @app.post('/api/account/logout')
@@ -503,10 +667,10 @@ def account_logout():
     token = authorization.removeprefix('Bearer ').strip() if authorization.startswith('Bearer ') else ''
     if not token:
         token = session.get('rtc_account_token', '')
-    if isinstance(token, str):
+    if isinstance(token, str) and 32 <= len(token) <= 128:
         token_hash = hashlib.sha256(token.encode()).hexdigest()
-        with _account_db() as connection:
-            connection.execute('DELETE FROM account_sessions WHERE token_hash=?', (token_hash,))
+        _firestore_call(
+            _firestore_session_ref(token_hash).delete, **_firestore_call_options())
     session.pop('rtc_account_token', None)
     return jsonify(status='logged_out' if account else 'already_logged_out')
 
@@ -521,10 +685,12 @@ def account_revoke_sessions():
     if not token:
         token = session.get('rtc_account_token', '')
     current_hash = hashlib.sha256(token.encode()).hexdigest() if isinstance(token, str) else ''
-    with _account_db() as connection:
-        connection.execute(
-            'DELETE FROM account_sessions WHERE account_id=? AND token_hash<>?',
-            (account['id'], current_hash))
+    sessions = _firestore_stream(
+        _firestore_db().collection('account_sessions')
+        .where(filter=FieldFilter('account_id', '==', account['id'])))
+    _delete_firestore_refs(
+        snapshot.reference for snapshot in sessions
+        if snapshot.reference.id != current_hash)
     return jsonify(status='other_sessions_revoked')
 
 
@@ -539,13 +705,24 @@ def account_delete():
     password_verifier = data.get('password_verifier')
     if not _valid_verifier(password_verifier):
         return jsonify(error='Password verification failed'), 401
-    with _account_db() as connection:
-        row = connection.execute(
-            'SELECT password_verifier FROM accounts WHERE id=?', (account['id'],)
-        ).fetchone()
-        if not row or not hmac.compare_digest(row['password_verifier'], password_verifier.lower()):
-            return jsonify(error='Password verification failed'), 401
-        connection.execute('DELETE FROM accounts WHERE id=?', (account['id'],))
+    account_ref = _firestore_account_ref(account['id'])
+    account_snapshot = _firestore_call(
+        account_ref.get, **_firestore_call_options())
+    account_data = account_snapshot.to_dict() if account_snapshot.exists else None
+    if not account_data or not hmac.compare_digest(
+            account_data['password_verifier'], password_verifier.lower()):
+        return jsonify(error='Password verification failed'), 401
+    invitations = _firestore_stream(account_ref.collection('saved_invitations'))
+    sessions = _firestore_stream(
+        _firestore_db().collection('account_sessions')
+        .where(filter=FieldFilter('account_id', '==', account['id'])))
+    _delete_firestore_refs(
+        [snapshot.reference for snapshot in invitations]
+        + [snapshot.reference for snapshot in sessions]
+    )
+    _firestore_call(
+        _firestore_email_ref(account_data['email']).delete, **_firestore_call_options())
+    _firestore_call(account_ref.delete, **_firestore_call_options())
     session.pop('rtc_account_token', None)
     return jsonify(status='account_deleted')
 
@@ -577,12 +754,12 @@ def account_invitations():
     account = _account_from_request()
     if not account:
         return jsonify(error='Not logged in'), 401
-    with _account_db() as connection:
-        rows = connection.execute("""
-            SELECT invitation_id,host_id,host_name,expires_at,ciphertext,nonce,updated_at
-            FROM saved_invitations WHERE account_id=? ORDER BY updated_at DESC LIMIT 24
-        """, (account['id'],)).fetchall()
-    return jsonify(invitations=[dict(row) for row in rows])
+    query = (_firestore_account_ref(account['id'])
+             .collection('saved_invitations')
+             .order_by('updated_at', direction=firestore.Query.DESCENDING)
+             .limit(24))
+    rows = [snapshot.to_dict() for snapshot in _firestore_stream(query)]
+    return jsonify(invitations=rows)
 
 
 @app.put('/api/account/invitations')
@@ -607,17 +784,19 @@ def account_save_invitation():
         return jsonify(error='Invalid saved invitation'), 400
     if expires_at is not None and (not isinstance(expires_at, str) or len(expires_at) > 64):
         return jsonify(error='Invalid invitation expiry'), 400
-    with _account_db() as connection:
-        connection.execute("""
-            INSERT INTO saved_invitations
-            (account_id,invitation_id,host_id,host_name,expires_at,ciphertext,nonce,updated_at)
-            VALUES(?,?,?,?,?,?,?,?)
-            ON CONFLICT(account_id,invitation_id) DO UPDATE SET
-                host_id=excluded.host_id,host_name=excluded.host_name,
-                expires_at=excluded.expires_at,ciphertext=excluded.ciphertext,
-                nonce=excluded.nonce,updated_at=excluded.updated_at
-        """, (account['id'], invitation_id, host_id, host_name, expires_at,
-              ciphertext, nonce, time.time()))
+    invitation = {
+        'invitation_id': invitation_id,
+        'host_id': host_id,
+        'host_name': host_name,
+        'expires_at': expires_at,
+        'ciphertext': ciphertext,
+        'nonce': nonce,
+        'updated_at': time.time(),
+    }
+    invitation_ref = (_firestore_account_ref(account['id'])
+                      .collection('saved_invitations')
+                      .document(_firebase_document_id(invitation_id)))
+    _firestore_call(invitation_ref.set, invitation, **_firestore_call_options())
     return jsonify(status='saved')
 
 
@@ -628,10 +807,10 @@ def account_delete_invitation(invitation_id):
         return jsonify(error='Not logged in'), 401
     if len(invitation_id) > 128:
         return jsonify(error='Invalid invitation'), 400
-    with _account_db() as connection:
-        connection.execute(
-            'DELETE FROM saved_invitations WHERE account_id=? AND invitation_id=?',
-            (account['id'], invitation_id))
+    invitation_ref = (_firestore_account_ref(account['id'])
+                      .collection('saved_invitations')
+                      .document(_firebase_document_id(invitation_id)))
+    _firestore_call(invitation_ref.delete, **_firestore_call_options())
     return jsonify(status='deleted')
 
 

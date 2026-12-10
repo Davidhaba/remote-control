@@ -23,7 +23,7 @@ internal sealed record HostInvitation(
 
 internal static class HostAccessStore
 {
-    private const int StateVersion = 4;
+    private const int StateVersion = 5;
     private const uint UiForbidden = 0x1;
     private static readonly SemaphoreSlim gate = new(1, 1);
     private static readonly string DirectoryPath = Path.Combine(
@@ -211,29 +211,6 @@ internal static class HostAccessStore
         finally { gate.Release(); }
     }
 
-    internal static async Task<string> GetClientOriginAsync(OpaqueServerProcess opaque)
-    {
-        await gate.WaitAsync();
-        try
-        {
-            var (state, _) = await LoadStateAsync(opaque);
-            return state.ClientOrigin;
-        }
-        finally { gate.Release(); }
-    }
-
-    internal static async Task SetClientOriginAsync(OpaqueServerProcess opaque, string origin)
-    {
-        await gate.WaitAsync();
-        try
-        {
-            var (state, _) = await LoadStateAsync(opaque);
-            if (!string.Equals(state.ClientOrigin, origin, StringComparison.Ordinal))
-                await SaveStateAsync(state with { ClientOrigin = origin });
-        }
-        finally { gate.Release(); }
-    }
-
     internal static async Task<bool> MarkInvitationAcceptedAsync(OpaqueServerProcess opaque, string id)
     {
         await gate.WaitAsync();
@@ -360,8 +337,6 @@ internal static class HostAccessStore
             if (valid.Count != state.Invitations.Count)
                 state = state with { Invitations = valid };
         }
-        if (state.ClientOrigin is null)
-            state = state with { ClientOrigin = "" };
         if (previousVersion < 4)
         {
             state = state with
@@ -525,7 +500,6 @@ internal static class HostAccessStore
         public string ServerStaticPublicKey { get; init; } = "";
         public string PasswordFingerprint { get; init; } = "";
         public bool RequireOwnerApproval { get; init; } = true;
-        public string ClientOrigin { get; init; } = "";
         public List<StoredInvitation> Invitations { get; init; } = [];
     }
 

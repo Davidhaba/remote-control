@@ -23,7 +23,10 @@
                 class="app-title-text">Remote Control</span></div>
         <div class="header-actions">
             <button type="button" class="btn btn-ghost setup-btn" id="accountButton" onclick="showAccountModal()">
-                <i class="fa fa-user-circle"></i><span id="accountButtonText">Account</span>
+                <i class="fa fa-user-circle" id="accountButtonIcon" aria-hidden="true"></i>
+                <i class="fa fa-spinner fa-spin" id="accountButtonSpinner" aria-hidden="true" hidden></i>
+                <span id="accountButtonText">Account</span>
+                <span id="accountButtonProgress" class="account-button-progress" hidden></span>
             </button>
             <button type="button" class="btn btn-ghost setup-btn" onclick="showSetupModal()">
                 <i class="fa fa-book"></i><span>How to start</span>
@@ -267,25 +270,31 @@
                 <label for="accountPassword">Password</label>
                 <input id="accountPassword" type="password" autocomplete="current-password" minlength="12" maxlength="128">
                 <div class="account-actions">
-                    <button type="button" class="btn btn-primary" onclick="accountLogin()">Sign in</button>
-                    <button type="button" class="btn btn-ghost" onclick="accountRegister()">Create account</button>
+                    <button type="button" class="btn btn-primary" id="accountLoginButton" onclick="accountLogin()">
+                        <i class="fa fa-sign-in" aria-hidden="true"></i><span>Sign in</span>
+                    </button>
+                    <button type="button" class="btn btn-ghost" id="accountRegisterButton" onclick="accountRegister()">
+                        <i class="fa fa-user-plus" aria-hidden="true"></i><span>Create account</span>
+                    </button>
                 </div>
             </div>
             <div id="accountLoggedIn" hidden>
                 <p class="modal-copy">Signed in as <strong id="accountEmailDisplay"></strong></p>
-                <div id="accountUnlockPanel" hidden>
-                    <p class="modal-copy">Enter your account password to unlock and sync your encrypted cloud PCs.</p>
-                    <label for="accountUnlockPassword">Account password</label>
-                    <input id="accountUnlockPassword" type="password" autocomplete="current-password" minlength="12" maxlength="128">
-                    <button type="button" class="btn btn-primary" onclick="accountUnlock()">Unlock saved PCs</button>
-                </div>
+                <p id="accountCloudKeyNotice" class="modal-copy" hidden>
+                    To restore your existing encrypted PCs on this device, sign out and sign in once more.
+                    This browser will then remember the encryption key. Connecting still requires the PC password.
+                </p>
                 <div class="account-actions">
-                    <button type="button" class="btn btn-ghost" onclick="accountRevokeSessions()">Sign out other devices</button>
-                    <button type="button" class="btn btn-ghost" onclick="accountLogout()">Sign out</button>
+                    <button type="button" class="btn btn-ghost" id="accountRevokeButton" onclick="accountRevokeSessions()">Sign out other devices</button>
+                    <button type="button" class="btn btn-ghost" id="accountLogoutButton" onclick="accountLogout()">Sign out</button>
                 </div>
                 <label for="accountDeletePassword">Delete account password</label>
                 <input id="accountDeletePassword" type="password" autocomplete="current-password" minlength="12" maxlength="128">
-                <button type="button" class="btn btn-ghost account-danger" onclick="accountDelete()">Delete account</button>
+                <button type="button" class="btn btn-ghost account-danger" id="accountDeleteButton" onclick="accountDelete()">Delete account</button>
+            </div>
+            <div id="accountProgress" class="account-progress" role="status" aria-live="polite" hidden>
+                <i class="fa fa-spinner fa-spin" aria-hidden="true"></i>
+                <span id="accountProgressText"></span>
             </div>
             <div id="accountStatus" class="info-text subdued" aria-live="polite"></div>
         </article>

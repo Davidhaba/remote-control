@@ -22,7 +22,7 @@ const socket = io(relayOrigin, { auth: { browser_token: browserToken }, withCred
 const opaqueClientModule = import('/static/vendor/opaque-1.1.0.js');
 const OPAQUE_KEY_STRETCHING = { 'argon2id-custom': { iterations: 3, memory: 65536, parallelism: 4 } };
 
-function apiFetch(path, options = {}) {
+async function apiFetch(path, options = {}) {
     const url = new URL(path, relayOrigin);
     const method = (options.method || 'GET').toUpperCase();
     let body = options.body;
@@ -132,6 +132,88 @@ async function deriveAccountKeys(password, kdfSalt) {
     return { aesKey, verifier, kdfSalt: bytesToBase64Url(salt) };
 }
 
+function openAccountKeyDatabase() {
+    if (!window.indexedDB) throw new Error('This browser cannot remember encrypted cloud PCs.');
+    return new Promise((resolve, reject) => {
+        const request = indexedDB.open('remoteControl.accountKeys.v1', 1);
+        request.onupgradeneeded = () => {
+            if (!request.result.objectStoreNames.contains('keys')) request.result.createObjectStore('keys');
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error || new Error('Could not open saved account keys.'));
+    });
+}
+
+async function storeAccountMasterKey(token, key) {
+    const database = await openAccountKeyDatabase();
+    return new Promise((resolve, reject) => {
+        const transaction = database.transaction('keys', 'readwrite');
+        transaction.objectStore('keys').put(key, token);
+        transaction.oncomplete = () => {
+            database.close();
+            resolve();
+        };
+        transaction.onerror = () => {
+            database.close();
+            reject(transaction.error || new Error('Could not remember the cloud encryption key.'));
+        };
+        transaction.onabort = () => {
+            database.close();
+            reject(transaction.error || new Error('Could not remember the cloud encryption key.'));
+        };
+    });
+}
+
+async function loadAccountMasterKey(token) {
+    const database = await openAccountKeyDatabase();
+    return new Promise((resolve, reject) => {
+        const transaction = database.transaction('keys', 'readonly');
+        const request = transaction.objectStore('keys').get(token);
+        request.onsuccess = () => resolve(request.result || null);
+        transaction.oncomplete = () => database.close();
+        transaction.onerror = () => {
+            database.close();
+            reject(transaction.error || new Error('Could not read the saved cloud encryption key.'));
+        };
+        transaction.onabort = () => {
+            database.close();
+            reject(transaction.error || new Error('Could not read the saved cloud encryption key.'));
+        };
+    });
+}
+
+async function removeAccountMasterKey(token) {
+    if (!token || !window.indexedDB) return;
+    const database = await openAccountKeyDatabase();
+    return new Promise((resolve, reject) => {
+        const transaction = database.transaction('keys', 'readwrite');
+        transaction.objectStore('keys').delete(token);
+        transaction.oncomplete = () => {
+            database.close();
+            resolve();
+        };
+        transaction.onerror = () => {
+            database.close();
+            reject(transaction.error || new Error('Could not remove the saved cloud encryption key.'));
+        };
+        transaction.onabort = () => {
+            database.close();
+            reject(transaction.error || new Error('Could not remove the saved cloud encryption key.'));
+        };
+    });
+}
+
+async function rememberAccountMasterKey(token, key) {
+    try {
+        await storeAccountMasterKey(token, key);
+        return true;
+    } catch (error) {
+        const status = document.getElementById('accountStatus');
+        if (status) status.textContent = `Signed in, but this browser could not remember the cloud key: ${error.message}`;
+        return false;
+    }
+}
+
 async function encryptInvitationToken(token) {
     if (!accountMasterKey) throw new Error('Sign in again to decrypt cloud invitations.');
     const nonce = crypto.getRandomValues(new Uint8Array(12));
@@ -152,10 +234,95 @@ function accountHeaders() {
     return accountToken ? { Authorization: `Bearer ${accountToken}` } : {};
 }
 
+function clearAccountSessionStorage() {
+    localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+    localStorage.removeItem(ACCOUNT_UID_KEY);
+}
+
+function renderAccountProgress() {
+    const operation = accountProgressOperations[accountProgressOperations.length - 1];
+    const message = operation?.message || '';
+    const progress = document.getElementById('accountProgress');
+    const text = document.getElementById('accountProgressText');
+    const accountButton = document.getElementById('accountButton');
+    const buttonIcon = document.getElementById('accountButtonIcon');
+    const buttonSpinner = document.getElementById('accountButtonSpinner');
+    const buttonText = document.getElementById('accountButtonText');
+    const buttonProgress = document.getElementById('accountButtonProgress');
+    if (progress) {
+        progress.hidden = !message;
+        progress.setAttribute('aria-busy', message ? 'true' : 'false');
+    }
+    if (text) text.textContent = message;
+    if (accountButton) {
+        accountButton.setAttribute('aria-busy', message ? 'true' : 'false');
+        accountButton.title = message;
+    }
+    if (buttonIcon) buttonIcon.hidden = Boolean(message);
+    if (buttonSpinner) buttonSpinner.hidden = !message;
+    if (buttonText) buttonText.hidden = Boolean(message);
+    if (buttonProgress) {
+        buttonProgress.hidden = !message;
+        buttonProgress.textContent = message;
+    }
+}
+
+function beginAccountProgress(message) {
+    const operation = { id: ++accountProgressOperationId, message };
+    accountProgressOperations.push(operation);
+    renderAccountProgress();
+    let finished = false;
+    return () => {
+        if (finished) return;
+        finished = true;
+        accountProgressOperations = accountProgressOperations.filter(item => item.id !== operation.id);
+        renderAccountProgress();
+    };
+}
+
+function beginAccountAction(message) {
+    if (accountActionInProgress) return null;
+    accountActionInProgress = true;
+    for (const id of [
+        'accountLoginButton', 'accountRegisterButton', 'accountRevokeButton',
+        'accountLogoutButton', 'accountDeleteButton',
+    ]) {
+        const button = document.getElementById(id);
+        if (button) button.disabled = true;
+    }
+    const status = document.getElementById('accountStatus');
+    if (status) status.textContent = '';
+    const finishProgress = beginAccountProgress(message);
+    return () => {
+        accountActionInProgress = false;
+        for (const id of [
+            'accountLoginButton', 'accountRegisterButton', 'accountRevokeButton',
+            'accountLogoutButton', 'accountDeleteButton',
+        ]) {
+            const button = document.getElementById(id);
+            if (button) button.disabled = false;
+        }
+        finishProgress();
+    };
+}
+
+function refreshAccountAfterAuth(account, successMessage) {
+    const status = document.getElementById('accountStatus');
+    if (status) status.textContent = successMessage;
+    accountBackgroundRefresh = accountRefresh(account).then(refreshed => {
+        if (refreshed && status) status.textContent = successMessage;
+    }).catch(error => {
+        if (status) status.textContent = error.message || 'Signed in, but could not load saved PCs.';
+    });
+    return accountBackgroundRefresh;
+}
+
 async function accountRegister() {
     const email = document.getElementById('accountEmail')?.value.trim().toLowerCase();
     const password = document.getElementById('accountPassword')?.value || '';
     const status = document.getElementById('accountStatus');
+    const finishAction = beginAccountAction('Creating account...');
+    if (!finishAction) return;
     try {
         const keys = await deriveAccountKeys(password);
         const response = await apiFetch('/api/account/register', {
@@ -168,12 +335,16 @@ async function accountRegister() {
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Could not create the account.');
         accountToken = result.account_token;
+        accountUid = result.account?.id || accountToken;
         accountMasterKey = keys.aesKey;
         localStorage.setItem(ACCOUNT_TOKEN_KEY, accountToken);
-        const refreshed = await accountRefresh();
-        if (status && refreshed) status.textContent = 'Account created.';
+        localStorage.setItem(ACCOUNT_UID_KEY, accountUid);
+        await rememberAccountMasterKey(accountUid, accountMasterKey);
+        refreshAccountAfterAuth(result.account, 'Account created.');
     } catch (error) {
         if (status) status.textContent = error.message || 'Could not create the account.';
+    } finally {
+        finishAction();
     }
 }
 
@@ -181,6 +352,8 @@ async function accountLogin() {
     const email = document.getElementById('accountEmail')?.value.trim().toLowerCase();
     const password = document.getElementById('accountPassword')?.value || '';
     const status = document.getElementById('accountStatus');
+    const finishAction = beginAccountAction('Signing in...');
+    if (!finishAction) return;
     try {
         const saltResponse = await apiFetch(`/api/account/kdf-salt?email=${encodeURIComponent(email)}`);
         const saltResult = await saltResponse.json();
@@ -194,59 +367,60 @@ async function accountLogin() {
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Could not sign in.');
         accountToken = result.account_token;
+        accountUid = result.account?.id || accountToken;
         accountMasterKey = keys.aesKey;
         localStorage.setItem(ACCOUNT_TOKEN_KEY, accountToken);
-        const refreshed = await accountRefresh();
-        if (status && refreshed) status.textContent = 'Signed in.';
+        localStorage.setItem(ACCOUNT_UID_KEY, accountUid);
+        await rememberAccountMasterKey(accountUid, accountMasterKey);
+        refreshAccountAfterAuth(result.account, 'Signed in.');
     } catch (error) {
         if (status) status.textContent = error.message || 'Could not sign in.';
-    }
-}
-
-async function accountUnlock() {
-    const email = document.getElementById('accountEmailDisplay')?.textContent.trim().toLowerCase();
-    const passwordInput = document.getElementById('accountUnlockPassword');
-    const password = passwordInput?.value || '';
-    const status = document.getElementById('accountStatus');
-    try {
-        const saltResponse = await apiFetch(`/api/account/kdf-salt?email=${encodeURIComponent(email)}`);
-        const saltResult = await saltResponse.json();
-        if (!saltResponse.ok) throw new Error(saltResult.error || 'Account not found.');
-        const keys = await deriveAccountKeys(password, saltResult.kdf_salt);
-        const response = await apiFetch('/api/account/login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email, password_verifier: keys.verifier }),
-        });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'Could not unlock saved PCs.');
-        accountToken = result.account_token;
-        accountMasterKey = keys.aesKey;
-        localStorage.setItem(ACCOUNT_TOKEN_KEY, accountToken);
-        if (passwordInput) passwordInput.value = '';
-        const refreshed = await accountRefresh();
-        if (status && refreshed) status.textContent = 'Saved PCs unlocked.';
-    } catch (error) {
-        if (status) status.textContent = error.message || 'Could not unlock saved PCs.';
+    } finally {
+        finishAction();
     }
 }
 
 async function accountLogout() {
+    const finishAction = beginAccountAction('Signing out...');
+    if (!finishAction) return;
+    const token = accountToken || localStorage.getItem(ACCOUNT_TOKEN_KEY) || '';
+    const keyId = accountUid || localStorage.getItem(ACCOUNT_UID_KEY) || token;
+    let logoutError = null;
     try {
-        await apiFetch('/api/account/logout', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...accountHeaders() },
-            body: '{}',
-        });
-    } catch {
+        try {
+            await apiFetch('/api/account/logout', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...accountHeaders() },
+                body: '{}',
+            });
+        } catch (error) {
+            logoutError = error;
+        }
+        accountToken = '';
+        accountUid = '';
+        accountMasterKey = null;
+        clearAccountSessionStorage();
+        try {
+            await removeAccountMasterKey(keyId);
+            if (token && token !== keyId) await removeAccountMasterKey(token);
+        } catch (error) {
+            const status = document.getElementById('accountStatus');
+            if (status) status.textContent = `Signed out, but could not remove this device's saved key: ${error.message}`;
+        }
+        await accountRefresh();
+        if (logoutError) {
+            const status = document.getElementById('accountStatus');
+            if (status) status.textContent =
+                `Signed out on this device, but the server session could not be revoked: ${logoutError.message}`;
+        }
+    } finally {
+        finishAction();
     }
-    accountToken = '';
-    accountMasterKey = null;
-    localStorage.removeItem(ACCOUNT_TOKEN_KEY);
-    await accountRefresh();
 }
 
 async function accountRevokeSessions() {
+    const finishAction = beginAccountAction('Revoking other sessions...');
+    if (!finishAction) return;
     const status = document.getElementById('accountStatus');
     try {
         const response = await apiFetch('/api/account/sessions/revoke', {
@@ -259,6 +433,8 @@ async function accountRevokeSessions() {
         if (status) status.textContent = 'Other account sessions revoked.';
     } catch (error) {
         if (status) status.textContent = error.message || 'Could not revoke sessions.';
+    } finally {
+        finishAction();
     }
 }
 
@@ -266,56 +442,110 @@ async function accountDelete() {
     const password = document.getElementById('accountDeletePassword')?.value || '';
     const status = document.getElementById('accountStatus');
     if (!window.confirm('Delete this account and all saved cloud PCs? This cannot be undone.')) return;
+    const finishAction = beginAccountAction('Deleting account...');
+    if (!finishAction) return;
     try {
         const meResponse = await apiFetch('/api/account/me', { headers: accountHeaders() });
         const me = await meResponse.json();
         if (!meResponse.ok) throw new Error(me.error || 'Could not verify the account.');
-        const accountSalt = me.account.kdf_salt;
-        const keys = await deriveAccountKeys(password, accountSalt);
-        const response = await apiFetch('/api/account', {
+        const keys = await deriveAccountKeys(password, me.account.kdf_salt);
+        const token = accountToken;
+        const options = {
             method: 'DELETE',
             headers: { 'Content-Type': 'application/json', ...accountHeaders() },
             body: JSON.stringify({ password_verifier: keys.verifier }),
-        });
+        };
+        const keyId = accountUid || localStorage.getItem(ACCOUNT_UID_KEY) || token;
+        const response = await apiFetch('/api/account', options);
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Could not delete the account.');
         accountToken = '';
+        accountUid = '';
         accountMasterKey = null;
-        localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+        clearAccountSessionStorage();
+        await removeAccountMasterKey(keyId);
+        if (token && token !== keyId) await removeAccountMasterKey(token);
         await accountRefresh();
         if (status) status.textContent = 'Account deleted.';
     } catch (error) {
         if (status) status.textContent = error.message || 'Could not delete the account.';
+    } finally {
+        finishAction();
     }
 }
 
-async function accountRefresh() {
+function accountRefresh(knownAccount = null) {
+    if (accountRefreshPromise) {
+        if (!knownAccount) return accountRefreshPromise;
+        return accountRefreshPromise.then(
+            () => accountRefresh(knownAccount),
+            () => accountRefresh(knownAccount),
+        );
+    }
+    const finishProgress = beginAccountProgress(
+        knownAccount ? 'Syncing saved PCs...' : 'Checking account...');
+    const promise = refreshAccountState(knownAccount).finally(() => {
+        finishProgress();
+        if (accountRefreshPromise === promise) accountRefreshPromise = null;
+    });
+    accountRefreshPromise = promise;
+    return promise;
+}
+
+async function refreshAccountState(knownAccount) {
     const loggedOut = document.getElementById('accountLoggedOut');
     const loggedIn = document.getElementById('accountLoggedIn');
-    const unlockPanel = document.getElementById('accountUnlockPanel');
     const buttonText = document.getElementById('accountButtonText');
     const emailDisplay = document.getElementById('accountEmailDisplay');
     if (!accountToken) accountToken = localStorage.getItem(ACCOUNT_TOKEN_KEY) || '';
+    if (!accountUid) accountUid = localStorage.getItem(ACCOUNT_UID_KEY) || '';
     if (!accountToken) {
         if (loggedOut) loggedOut.hidden = false;
         if (loggedIn) loggedIn.hidden = true;
-        if (unlockPanel) unlockPanel.hidden = true;
         if (buttonText) buttonText.textContent = 'Account';
         cloudInvitations = [];
         renderSavedInvitations();
         return false;
     }
+    let sessionRejected = false;
     try {
-        const response = await apiFetch('/api/account/me', {
-            headers: accountHeaders(),
-        });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'Account session expired.');
+        let result;
+        if (knownAccount) {
+            result = { account: knownAccount };
+        } else {
+            const response = await apiFetch('/api/account/me', {
+                headers: accountHeaders(),
+            });
+            result = await response.json();
+            if (!response.ok) {
+                sessionRejected = response.status === 401;
+                throw new Error(result.error || 'Account session expired.');
+            }
+        }
+        accountUid = result.account.id || accountUid || accountToken;
+        if (accountUid) localStorage.setItem(ACCOUNT_UID_KEY, accountUid);
         if (loggedOut) loggedOut.hidden = true;
         if (loggedIn) loggedIn.hidden = false;
-        if (unlockPanel) unlockPanel.hidden = Boolean(accountMasterKey);
         if (buttonText) buttonText.textContent = 'Cloud account';
         if (emailDisplay) emailDisplay.textContent = result.account.email;
+        if (!accountMasterKey) {
+            try {
+                let rememberedKey = await loadAccountMasterKey(accountUid);
+                if (!rememberedKey && accountToken !== accountUid) {
+                    rememberedKey = await loadAccountMasterKey(accountToken);
+                    if (rememberedKey) await storeAccountMasterKey(accountUid, rememberedKey);
+                }
+                if (rememberedKey && rememberedKey.type === 'secret'
+                    && rememberedKey.algorithm?.name === 'AES-GCM'
+                    && rememberedKey.extractable === false
+                    && rememberedKey.usages.includes('decrypt')) {
+                    accountMasterKey = rememberedKey;
+                }
+            } catch (error) {
+                const status = document.getElementById('accountStatus');
+                if (status) status.textContent = error.message || 'Could not restore this device’s cloud key.';
+            }
+        }
         let syncSucceeded = true;
         if (accountMasterKey) {
             for (const invitation of loadSavedInvitations()) {
@@ -332,14 +562,16 @@ async function accountRefresh() {
         const cloudLoaded = await renderCloudInvitations();
         return cloudLoaded && syncSucceeded;
     } catch (error) {
-        accountToken = '';
-        accountMasterKey = null;
         cloudInvitations = [];
-        localStorage.removeItem(ACCOUNT_TOKEN_KEY);
-        if (loggedOut) loggedOut.hidden = false;
-        if (loggedIn) loggedIn.hidden = true;
-        if (unlockPanel) unlockPanel.hidden = true;
-        if (buttonText) buttonText.textContent = 'Account';
+        if (sessionRejected) {
+            accountToken = '';
+            accountUid = '';
+            accountMasterKey = null;
+            clearAccountSessionStorage();
+            if (loggedOut) loggedOut.hidden = false;
+            if (loggedIn) loggedIn.hidden = true;
+            if (buttonText) buttonText.textContent = 'Account';
+        }
         renderSavedInvitations();
         const status = document.getElementById('accountStatus');
         if (status) status.textContent = error.message || 'Could not refresh the account.';
@@ -349,48 +581,66 @@ async function accountRefresh() {
 
 async function saveCloudInvitation(invitation) {
     if (!accountToken || !accountMasterKey || !invitation?.token) return false;
-    const encrypted = await encryptInvitationToken(invitation.token);
-    const response = await apiFetch('/api/account/invitations', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', ...accountHeaders() },
-        body: JSON.stringify({
+    const finishProgress = beginAccountProgress('Saving PC to cloud...');
+    try {
+        const encrypted = await encryptInvitationToken(invitation.token);
+        const response = await apiFetch('/api/account/invitations', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', ...accountHeaders() },
+            body: JSON.stringify({
+                invitation_id: invitation.invitationId,
+                host_id: invitation.hostId,
+                host_name: invitation.hostName || invitation.hostId,
+                expires_at: invitation.expiresAtUtc || null,
+                ciphertext: encrypted.ciphertext,
+                nonce: encrypted.nonce,
+            }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not save this PC to the cloud.');
+        cloudInvitations = [{
             invitation_id: invitation.invitationId,
             host_id: invitation.hostId,
             host_name: invitation.hostName || invitation.hostId,
             expires_at: invitation.expiresAtUtc || null,
             ciphertext: encrypted.ciphertext,
             nonce: encrypted.nonce,
-        }),
-    });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || 'Could not save this PC to the cloud.');
-    cloudInvitations = [{
-        invitation_id: invitation.invitationId,
-        host_id: invitation.hostId,
-        host_name: invitation.hostName || invitation.hostId,
-        expires_at: invitation.expiresAtUtc || null,
-        ciphertext: encrypted.ciphertext,
-        nonce: encrypted.nonce,
-    }, ...cloudInvitations.filter(item => item.invitation_id !== invitation.invitationId)];
-    renderSavedInvitations();
-    return true;
+        }, ...cloudInvitations.filter(item => item.invitation_id !== invitation.invitationId)];
+        renderSavedInvitations();
+        return true;
+    } finally {
+        finishProgress();
+    }
 }
 
 async function removeCloudInvitation(invitationId) {
-    if (!accountToken) return;
-    await apiFetch(`/api/account/invitations/${encodeURIComponent(invitationId)}`, {
-        method: 'DELETE',
-        headers: accountHeaders(),
-    }).catch(() => {});
+    if (!accountToken) return true;
+    const finishProgress = beginAccountProgress('Removing saved PC...');
+    try {
+        const response = await apiFetch(`/api/account/invitations/${encodeURIComponent(invitationId)}`, {
+            method: 'DELETE',
+            headers: accountHeaders(),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not remove this PC from the cloud.');
+        return true;
+    } catch (error) {
+        const status = document.getElementById('accountStatus');
+        if (status) status.textContent = error.message || 'Could not remove this PC from the cloud.';
+        return false;
+    } finally {
+        finishProgress();
+    }
 }
 
 async function renderCloudInvitations() {
-    if (!accountToken) {
-        cloudInvitations = [];
-        renderSavedInvitations();
-        return true;
-    }
+    const finishProgress = beginAccountProgress('Loading saved PCs...');
     try {
+        if (!accountToken) {
+            cloudInvitations = [];
+            renderSavedInvitations();
+            return true;
+        }
         const response = await apiFetch('/api/account/invitations', { headers: accountHeaders() });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Could not load saved PCs.');
@@ -402,6 +652,8 @@ async function renderCloudInvitations() {
         if (status) status.textContent = error.message;
         renderSavedInvitations();
         return false;
+    } finally {
+        finishProgress();
     }
 }
 
@@ -447,7 +699,7 @@ function saveSavedInvitation(invitation) {
     renderSavedInvitations();
     if (accountToken && !accountMasterKey) {
         const status = document.getElementById('accountStatus');
-        if (status) status.textContent = 'Saved on this device. Enter your account password to sync it to the cloud.';
+        if (status) status.textContent = 'Saved on this device. Sign out and sign in again to enable cloud sync on this device.';
         return Promise.resolve(false);
     }
     if (!accountToken || !accountMasterKey) return Promise.resolve(false);
@@ -472,6 +724,8 @@ function removeSavedInvitation(invitationId) {
 function renderSavedInvitations() {
     const container = document.getElementById('savedInvitations');
     if (!container) return;
+    const cloudKeyNotice = document.getElementById('accountCloudKeyNotice');
+    if (cloudKeyNotice) cloudKeyNotice.hidden = !accountToken || Boolean(accountMasterKey) || cloudInvitations.length === 0;
     container.replaceChildren();
     const saved = loadSavedInvitations();
     const merged = new Map(saved.map(item => [item.invitationId, { local: item, cloud: null }]));
@@ -503,7 +757,7 @@ function renderSavedInvitations() {
                 ? 'Saved in cloud · available on this device'
                 : accountMasterKey
                     ? 'Saved in cloud'
-                    : 'Saved in cloud · unlock account to connect';
+                    : 'Saved in cloud · sign in again on this device to connect';
         } else {
             const expires = local.expiresAtUtc ? new Date(local.expiresAtUtc) : null;
             detail.textContent = expires && !Number.isNaN(expires.getTime())
@@ -535,7 +789,9 @@ function renderSavedInvitations() {
                 removeSavedInvitation(invitationId);
                 return;
             }
-            removeCloudInvitation(invitationId).then(renderCloudInvitations);
+            removeCloudInvitation(invitationId).then(removed => {
+                if (removed) renderCloudInvitations();
+            });
         });
         row.append(main, remove);
         container.append(row);
@@ -578,8 +834,15 @@ let invitationSubmitting = false;
 const SAVED_INVITATIONS_KEY = 'remoteControl.savedInvitations.v1';
 const MAX_SAVED_INVITATIONS = 12;
 const ACCOUNT_TOKEN_KEY = 'remoteControl.accountToken.v1';
+const ACCOUNT_UID_KEY = 'remoteControl.accountUid.v1';
 let accountToken = '';
+let accountUid = '';
 let accountMasterKey = null;
+let accountActionInProgress = false;
+let accountBackgroundRefresh = Promise.resolve(false);
+let accountRefreshPromise = null;
+let accountProgressOperations = [];
+let accountProgressOperationId = 0;
 let cloudInvitations = [];
 let rtcSetupGeneration = 0;
 let pointerChannel = null;
@@ -1003,6 +1266,11 @@ async function connectUsingInvitation(invitation, password) {
             throw new Error(challenge.error || 'The invitation could not be verified.');
         }
         pendingSessionId = challenge.session_id;
+        if (attemptId !== connectAttemptId) {
+            await disconnectPendingInvitation(pendingSessionId);
+            pendingSessionId = null;
+            return;
+        }
         const finish = client.finishLogin({
             clientLoginState: login.clientLoginState,
             loginResponse: challenge.login_response,
@@ -1026,6 +1294,11 @@ async function connectUsingInvitation(invitation, password) {
             }),
         });
         const result = await finishResponse.json();
+        if (attemptId !== connectAttemptId) {
+            if (pendingSessionId) await disconnectPendingInvitation(pendingSessionId);
+            pendingSessionId = null;
+            return;
+        }
         if (!finishResponse.ok || result.status !== 'connected') {
             activeSessionKey = null;
             throw new Error(result.error || 'The password was rejected or the host owner did not approve the connection.');
@@ -1042,11 +1315,11 @@ async function connectUsingInvitation(invitation, password) {
             statusDiv.textContent = error.message || 'Could not connect using this invitation.';
             const info = document.getElementById('invitationInfo');
             if (info) info.textContent = error.message || 'Could not connect using this invitation.';
+            retryPassword = '';
+            activeSessionKey = null;
         }
-        retryPassword = '';
-        activeSessionKey = null;
     } finally {
-        invitationSubmitting = false;
+        if (attemptId === connectAttemptId) invitationSubmitting = false;
     }
 }
 
@@ -1478,17 +1751,15 @@ let screenWidth = 1280, screenHeight = 720;
 socket.on('session_ready', async (data) => {
     const statusDiv = getStatusElement();
     try {
-        if (data && data.browser_sid === socket.id && data.session_id && selectedHost && data.host_id === selectedHost) {
-            if (activeSessionId === data.session_id) return;
-            if (webrtcPeer) await closeWebRTCConnection();
-            activeSessionId = data.session_id;
-            clearConnectAttemptTimer();
-            statusDiv.className = 'status loading';
-            statusDiv.textContent = 'Connecting via WebRTC...';
-            await startWebRTCSession();
-        } else {
-            throw new Error('Host ID mismatch');
-        }
+        if (!data || data.browser_sid !== socket.id || !data.session_id
+            || !selectedHost || data.host_id !== selectedHost) return;
+        if (activeSessionId === data.session_id) return;
+        if (webrtcPeer) await closeWebRTCConnection();
+        activeSessionId = data.session_id;
+        clearConnectAttemptTimer();
+        statusDiv.className = 'status loading';
+        statusDiv.textContent = 'Connecting via WebRTC...';
+        await startWebRTCSession();
     } catch (e) {
         if (statusDiv) {
             statusDiv.className = 'status error';
@@ -2109,6 +2380,12 @@ function showScreenView() {
 
 function disconnectAndBack() {
     const endedSessionId = activeSessionId;
+    connectAttemptId++;
+    clearConnectAttemptTimer();
+    invitationSubmitting = false;
+    selectedHost = null;
+    retryInProgress = false;
+    suppressConnectionOverlay = false;
     closeWebRTCConnection();
     try {
         apiFetch('/api/disconnect', {
@@ -2120,6 +2397,11 @@ function disconnectAndBack() {
     isConnected = false;
     retryInvitation = null;
     retryPassword = '';
+    activeSessionKey = null;
+    const invitationButton = document.getElementById('invitationConnectButton');
+    if (invitationButton) invitationButton.disabled = false;
+    const invitationInfo = document.getElementById('invitationInfo');
+    if (invitationInfo) invitationInfo.textContent = '';
     const hostPassword = document.getElementById('hostPassword');
     if (hostPassword) hostPassword.value = '';
     hideConnectionOverlay();

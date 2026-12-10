@@ -113,6 +113,24 @@ body.screen-active .connect-header {
     color: var(--accent-strong);
 }
 
+.setup-btn .account-button-progress {
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#accountButtonIcon[hidden],
+#accountButtonSpinner[hidden],
+#accountButtonText[hidden],
+#accountButtonProgress[hidden] {
+    display: none !important;
+}
+
+#accountButton[aria-busy="true"] {
+    cursor: progress;
+}
+
 .header-actions {
     display: flex;
     align-items: center;
@@ -145,6 +163,25 @@ body.screen-active .connect-header {
     display: flex;
     gap: 8px;
     margin-top: 14px;
+}
+
+.account-modal button:disabled {
+    cursor: wait;
+    opacity: 0.65;
+}
+
+.account-progress {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin-top: 12px;
+    color: var(--accent-strong);
+    font-size: 13px;
+    font-weight: 700;
+}
+
+.account-progress[hidden] {
+    display: none;
 }
 
 .account-danger {
@@ -1918,6 +1955,12 @@ body:not(.screen-active) #screenHeader {
 
     .setup-btn span {
         display: none;
+    }
+
+    .setup-btn .account-button-progress:not([hidden]) {
+        display: inline;
+        max-width: 76px;
+        font-size: 11px;
     }
 
     .setup-modal {
