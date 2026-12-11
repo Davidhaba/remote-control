@@ -1971,7 +1971,9 @@ function setupMouseEvents() {
         cachedRect.right = cachedRect.left + cachedRect.width;
         cachedRect.bottom = cachedRect.top + cachedRect.height;
         if (!isInsideVideo(e.clientX, e.clientY)) return;
-        const clicks = e.deltaY > 0 ? -1 : 1;
+        if (!e.deltaY) return;
+        const pixels = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+        const clicks = Math.max(-20, Math.min(20, -Math.sign(pixels) * Math.max(1, Math.round(Math.abs(pixels) / 100))));
         sendCommand({ type: 'mouse_scroll', clicks });
     }, { passive: false });
 
@@ -2052,25 +2054,41 @@ function setupMouseEvents() {
         const second = touches[1];
         return Math.hypot(second.clientX - first.clientX, second.clientY - first.clientY);
     };
-    const updatePinchZoom = (event) => {
+    const updateMultiTouchGesture = (event) => {
         if (!pinchGesture || event.touches.length < 2 || !screenContent) return;
         const first = event.touches[0];
         const second = event.touches[1];
         const midpointX = (first.clientX + second.clientX) / 2;
         const midpointY = (first.clientY + second.clientY) / 2;
+        const distance = pinchDistance(event.touches);
+        pinchGesture.mode = RemoteCore.classifyTwoFingerMode(
+            pinchGesture.mode,
+            pinchGesture.startDistance,
+            distance,
+            pinchGesture.startMidpointX,
+            pinchGesture.startMidpointY,
+            midpointX,
+            midpointY);
+        if (!pinchGesture.mode) return;
+        pinchGesture.moved = true;
+        pinchGesture.twoFingerTap = false;
+        if (pinchGesture.mode === 'scroll') {
+            const deltaY = midpointY - pinchGesture.lastMidpointY;
+            const scroll = RemoteCore.consumeTouchScroll(
+                pinchGesture.scrollRemainder || 0, deltaY, 18);
+            pinchGesture.scrollRemainder = scroll.remainder;
+            pinchGesture.lastMidpointX = midpointX;
+            pinchGesture.lastMidpointY = midpointY;
+            if (scroll.clicks) sendCommand({ type: 'mouse_scroll', clicks: scroll.clicks });
+            return;
+        }
         const areaRect = screenArea.getBoundingClientRect();
-        const nextZoom = Math.max(1, Math.min(20, pinchGesture.startZoom * pinchDistance(event.touches) / pinchGesture.startDistance));
+        const nextZoom = Math.max(1, Math.min(20, pinchGesture.startZoom * distance / pinchGesture.startDistance));
         const localX = (pinchGesture.startMidpointX - areaRect.left - pinchGesture.startOffsetX) / pinchGesture.startZoom;
         const localY = (pinchGesture.startMidpointY - areaRect.top - pinchGesture.startOffsetY) / pinchGesture.startZoom;
         screenZoom = nextZoom;
         screenOffsetX = pinchGesture.startOffsetX + (midpointX - pinchGesture.startMidpointX) - localX * (screenZoom - pinchGesture.startZoom);
         screenOffsetY = pinchGesture.startOffsetY + (midpointY - pinchGesture.startMidpointY) - localY * (screenZoom - pinchGesture.startZoom);
-        pinchGesture.moved = pinchGesture.moved
-            || Math.abs(pinchDistance(event.touches) - pinchGesture.startDistance) > TAP_MOVE_THRESHOLD
-            || Math.hypot(
-                midpointX - pinchGesture.startMidpointX,
-                midpointY - pinchGesture.startMidpointY
-            ) > TAP_MOVE_THRESHOLD;
         applyScreenTransform();
         updateCursorDisplay();
         if (touchInputMode === 'touchpad') ensureCursorVisible();
@@ -2134,6 +2152,10 @@ function setupMouseEvents() {
                 startOffsetY: screenOffsetY,
                 startMidpointX: (event.touches[0].clientX + event.touches[1].clientX) / 2,
                 startMidpointY: (event.touches[0].clientY + event.touches[1].clientY) / 2,
+                lastMidpointX: (event.touches[0].clientX + event.touches[1].clientX) / 2,
+                lastMidpointY: (event.touches[0].clientY + event.touches[1].clientY) / 2,
+                scrollRemainder: 0,
+                mode: null,
             };
             return;
         }
@@ -2179,7 +2201,7 @@ function setupMouseEvents() {
         if (!isConnected || !isMobileTouchSession() || event.touches.length < 1) return;
         event.preventDefault();
         if (pinchGesture) {
-            updatePinchZoom(event);
+            updateMultiTouchGesture(event);
             return;
         }
         if (!touchGesture) return;

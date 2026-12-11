@@ -28,6 +28,23 @@
         };
     }
 
+    function classifyTwoFingerMode(mode, startDistance, currentDistance, startX, startY, currentX, currentY) {
+        if (mode === 'zoom' || mode === 'scroll') return mode;
+        const distanceChange = Math.abs(currentDistance - startDistance);
+        const zoomThreshold = Math.max(8, startDistance * 0.04);
+        if (distanceChange >= zoomThreshold) return 'zoom';
+        const deltaX = currentX - startX;
+        const deltaY = currentY - startY;
+        if (Math.abs(deltaY) >= 10 && Math.abs(deltaY) >= Math.abs(deltaX) * 0.75) return 'scroll';
+        return null;
+    }
+
+    function consumeTouchScroll(remainder, deltaY, pixelsPerClick = 18) {
+        const total = remainder + deltaY;
+        const clicks = clamp(Math.trunc(total / Math.max(1, pixelsPerClick)), -20, 20);
+        return { clicks, remainder: total - clicks * Math.max(1, pixelsPerClick) };
+    }
+
     function summarizeStats(report, previous) {
         const entries = Array.from(report.values());
         const inbound = entries.find(stat => stat.type === 'inbound-rtp' && (stat.kind === 'video' || stat.mediaType === 'video'));
@@ -93,7 +110,15 @@
             },
         };
     }
-    const api = { videoContentRect, remotePoint, centeredViewportOffset, summarizeStats, createPointerSender };
+    const api = {
+        videoContentRect,
+        remotePoint,
+        centeredViewportOffset,
+        classifyTwoFingerMode,
+        consumeTouchScroll,
+        summarizeStats,
+        createPointerSender,
+    };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else root.RemoteCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);
