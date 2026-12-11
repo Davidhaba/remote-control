@@ -1406,6 +1406,7 @@ async function retryConnection() {
 
 async function closeWebRTCConnection() {
     releaseAllInputs();
+    closeTouchModePanel();
     rtcSetupGeneration++;
     activeSessionId = null;
     activeSessionKey = null;
@@ -1500,13 +1501,15 @@ function setTouchInputMode(mode) {
     } catch (error) {
     }
     document.querySelectorAll('.mode-option').forEach(button => {
-        button.classList.toggle('active', button.dataset.mode === touchInputMode);
+        const active = button.dataset.mode === touchInputMode;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
     });
     const description = document.getElementById('touchModeDescription');
     if (description) {
         description.textContent = touchInputMode === 'touchpad'
-            ? 'Slide to move the cursor; tap to click at the cursor.'
-            : 'Press to hold the mouse button; release to finish the drag.';
+            ? 'Touchpad selected. Swipe anywhere to move the remote cursor.'
+            : 'Direct touch selected. Tap or hold exactly where you want to interact.';
     }
 }
 
@@ -2453,10 +2456,10 @@ function showScreenView() {
 
     const qualitySection = document.getElementById('qualitySection');
     if (qualitySection) qualitySection.style.display = 'block';
-    const mobileControlModeEl = document.getElementById('mobileControlMode');
-    if (mobileControlModeEl) {
-        mobileControlModeEl.hidden = !isMobileTouchSession();
-        mobileControlModeEl.style.display = isMobileTouchSession() ? 'block' : 'none';
+    const touchModeBtn = document.getElementById('touchModeBtn');
+    if (touchModeBtn) {
+        touchModeBtn.hidden = !isMobileTouchSession();
+        touchModeBtn.style.display = isMobileTouchSession() ? '' : 'none';
     }
 
     const rp = document.getElementById('rightPanel');
@@ -2564,6 +2567,28 @@ function showKeyboardPanelTab(tabName) {
     }, 100);
 }
 
+function toggleTouchModePanel() {
+    const touchModeBtn = document.getElementById('touchModeBtn');
+    if (!touchModeBtn) return;
+    const mobileControlMode = document.getElementById("mobileControlMode");
+    if (!mobileControlMode) return;
+    const open = !touchModeBtn.classList.contains('active');
+    touchModeBtn.classList.toggle('active', open);
+    mobileControlMode.style.display = open ? 'flex' : 'none';
+    mobileControlMode.setAttribute('aria-hidden', String(!open));
+}
+
+function closeTouchModePanel(event) {
+    if (event && event.target !== event.currentTarget) return;
+    const touchModeBtn = document.getElementById('touchModeBtn');
+    const mobileControlMode = document.getElementById('mobileControlMode');
+    touchModeBtn?.classList.remove('active');
+    if (mobileControlMode) {
+        mobileControlMode.style.display = 'none';
+        mobileControlMode.setAttribute('aria-hidden', 'true');
+    }
+}
+
 function togglePanel(btn = null) {
     if (!btn || btn.disabled) return;
     const rp = document.getElementById('screenHeader');
@@ -2611,7 +2636,15 @@ function toggleFullscreen() {
     if (isFullscreen) { document.documentElement.requestFullscreen().catch(() => { }); } else { if (document.fullscreenElement) { document.exitFullscreen(); } }
 }
 
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isFullscreen) { toggleFullscreen(); } });
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const touchModePanel = document.getElementById('mobileControlMode');
+    if (touchModePanel?.getAttribute('aria-hidden') === 'false') {
+        closeTouchModePanel();
+    } else if (isFullscreen) {
+        toggleFullscreen();
+    }
+});
 
 window.addEventListener('beforeunload', (e) => {
     releaseAllInputs();
