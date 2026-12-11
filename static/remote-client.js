@@ -2215,12 +2215,10 @@ function setupMouseEvents() {
         touchGesture.lastY = point.screenY;
         if (touchInputMode === 'touchpad') {
             const areaRect = screenArea.getBoundingClientRect();
+            const remoteDiagonal = Math.hypot(screenWidth, screenHeight);
+            const touchDiagonal = Math.max(1, Math.hypot(areaRect.width, areaRect.height));
             const scale = RemoteCore.touchpadPointerScale(
-                screenWidth,
-                screenHeight,
-                areaRect.width,
-                areaRect.height,
-                TOUCHPAD_SENSITIVITY);
+                remoteDiagonal, touchDiagonal, screenZoom, TOUCHPAD_SENSITIVITY);
             const dragDistance = Math.hypot(touchGesture.pendingX, touchGesture.pendingY);
             if (!touchGesture.moved && dragDistance > 0) {
                 touchGesture.moved = true;
