@@ -2074,12 +2074,10 @@ function setupMouseEvents() {
         pinchGesture.twoFingerTap = false;
         if (pinchGesture.mode === 'scroll') {
             const deltaY = midpointY - pinchGesture.lastMidpointY;
-            const scroll = RemoteCore.consumeTouchScroll(
-                pinchGesture.scrollRemainder || 0, deltaY, 18);
-            pinchGesture.scrollRemainder = scroll.remainder;
             pinchGesture.lastMidpointX = midpointX;
             pinchGesture.lastMidpointY = midpointY;
-            if (scroll.clicks) sendCommand({ type: 'mouse_scroll', clicks: scroll.clicks });
+            const clicks = RemoteCore.touchScrollClicks(deltaY);
+            if (Math.abs(clicks) > 0.001) sendCommand({ type: 'mouse_scroll', clicks });
             return;
         }
         const areaRect = screenArea.getBoundingClientRect();
@@ -2154,7 +2152,6 @@ function setupMouseEvents() {
                 startMidpointY: (event.touches[0].clientY + event.touches[1].clientY) / 2,
                 lastMidpointX: (event.touches[0].clientX + event.touches[1].clientX) / 2,
                 lastMidpointY: (event.touches[0].clientY + event.touches[1].clientY) / 2,
-                scrollRemainder: 0,
                 mode: null,
             };
             return;
@@ -2218,9 +2215,12 @@ function setupMouseEvents() {
         touchGesture.lastY = point.screenY;
         if (touchInputMode === 'touchpad') {
             const areaRect = screenArea.getBoundingClientRect();
-            const remoteDiagonal = Math.hypot(screenWidth, screenHeight);
-            const touchDiagonal = Math.max(1, Math.hypot(areaRect.width, areaRect.height));
-            const scale = (remoteDiagonal / touchDiagonal) * TOUCHPAD_SENSITIVITY / Math.max(1, screenZoom);
+            const scale = RemoteCore.touchpadPointerScale(
+                screenWidth,
+                screenHeight,
+                areaRect.width,
+                areaRect.height,
+                TOUCHPAD_SENSITIVITY);
             const dragDistance = Math.hypot(touchGesture.pendingX, touchGesture.pendingY);
             if (!touchGesture.moved && dragDistance > 0) {
                 touchGesture.moved = true;

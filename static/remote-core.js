@@ -39,10 +39,14 @@
         return null;
     }
 
-    function consumeTouchScroll(remainder, deltaY, pixelsPerClick = 18) {
-        const total = remainder + deltaY;
-        const clicks = clamp(Math.trunc(total / Math.max(1, pixelsPerClick)), -20, 20);
-        return { clicks, remainder: total - clicks * Math.max(1, pixelsPerClick) };
+    function touchScrollClicks(deltaY, pixelsPerClick = 18) {
+        return clamp(deltaY / Math.max(1, pixelsPerClick), -20, 20);
+    }
+
+    function touchpadPointerScale(remoteWidth, remoteHeight, areaWidth, areaHeight, sensitivity = 1) {
+        const remoteDiagonal = Math.hypot(remoteWidth, remoteHeight);
+        const touchDiagonal = Math.max(1, Math.hypot(areaWidth, areaHeight));
+        return remoteDiagonal / touchDiagonal * sensitivity;
     }
 
     function summarizeStats(report, previous) {
@@ -115,7 +119,8 @@
         remotePoint,
         centeredViewportOffset,
         classifyTwoFingerMode,
-        consumeTouchScroll,
+        touchScrollClicks,
+        touchpadPointerScale,
         summarizeStats,
         createPointerSender,
     };
