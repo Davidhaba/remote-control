@@ -45,7 +45,7 @@
 
     function touchpadPointerScale(remoteDiagonal, touchDiagonal, zoom, sensitivity = 1.6) {
         const safeZoom = Math.max(1, zoom);
-        const zoomExponent = 0.5 + 0.15 * (1 - 1 / safeZoom);
+        const zoomExponent = 0.5 + 0.25 * (1 - 1 / safeZoom);
         return (remoteDiagonal / Math.max(1, touchDiagonal))
             * sensitivity
             / Math.pow(safeZoom, zoomExponent);
