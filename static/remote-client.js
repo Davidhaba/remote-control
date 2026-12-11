@@ -859,6 +859,8 @@ let webrtcReady = false;
 let remoteMediaStream = null;
 let pendingRemoteCandidates = [];
 let remoteDescriptionSet = false;
+let nativeCursor = null;
+let cursorImageGeneration = 0;
 
 let lastMouseX = 0, lastMouseY = 0;
 let mouseSetupDone = false;
@@ -1438,6 +1440,7 @@ async function closeWebRTCConnection() {
     if (peer) { try { peer.close(); } catch (_) {} }
     const remoteVideo = document.getElementById('remoteVideo');
     if (remoteVideo) {
+        remoteVideo.classList.remove('control-cursor');
         remoteVideo.pause();
         remoteVideo.srcObject = null;
     }
@@ -1447,7 +1450,12 @@ async function closeWebRTCConnection() {
     remoteAudio.muted = true;
     updateTransmissionToggle('audioToggle', 'System audio', false);
     remoteMediaStream = null;
-    document.getElementById('remoteCursorCircle').style.display = 'none';
+    nativeCursor = null;
+    cursorImageGeneration++;
+    const cursor = document.getElementById('remoteCursorCircle');
+    cursor.classList.remove('native-cursor');
+    cursor.style.backgroundImage = '';
+    cursor.style.display = 'none';
     const keyboardInput = document.getElementById('keyboardInput');
     if (keyboardInput) keyboardInput.value = '';
     resetControlPanels();
@@ -1642,7 +1650,7 @@ async function startWebRTCSession() {
         startConnectionStats(pc);
     };
     channel.onmessage = event => {
-        if (pc !== webrtcPeer || typeof event.data !== 'string' || event.data.length > 65536) return;
+        if (pc !== webrtcPeer || typeof event.data !== 'string' || event.data.length > 262144) return;
         try {
             const payload = JSON.parse(event.data);
             if (payload.type === 'screen_info' && payload.width > 0 && payload.height > 0) {
@@ -1654,6 +1662,8 @@ async function startWebRTCSession() {
                 if (Number.isFinite(payload.bitrateKbps)) details.push(`target ${(payload.bitrateKbps / 1000).toFixed(1)} Mbps`);
                 document.getElementById('hostStreamInfo').textContent = details.filter(Boolean).join(' \u00b7 ');
                 updateVideoSize();
+            } else if (payload.type === 'cursor') {
+                updateNativeCursor(payload);
             } else if (payload.type === 'pong') {
                 pendingPings.delete(payload.id);
             } else if (payload.type === 'error') {
@@ -1807,13 +1817,66 @@ function updateCursorDisplay() {
     const x = (rect.left + lastMouseX * rect.width / screenWidth - content.left) / screenZoom;
     const y = (rect.top + lastMouseY * rect.height / screenHeight - content.top) / screenZoom;
     const circle = document.getElementById('remoteCursorCircle');
-    const size = 12 / screenZoom;
-    circle.style.width = `${size}px`;
-    circle.style.height = `${size}px`;
-    circle.style.left = `${x - size / 2}px`;
-    circle.style.top = `${y - size / 2}px`;
-    circle.style.borderWidth = `${1.5 / screenZoom}px`;
+    if (nativeCursor) {
+        const scaleX = rect.width / screenWidth / screenZoom;
+        const scaleY = rect.height / screenHeight / screenZoom;
+        circle.style.width = `${nativeCursor.width * scaleX}px`;
+        circle.style.height = `${nativeCursor.height * scaleY}px`;
+        circle.style.left = `${x - nativeCursor.hotspotX * scaleX}px`;
+        circle.style.top = `${y - nativeCursor.hotspotY * scaleY}px`;
+    } else {
+        const size = 12 / screenZoom;
+        circle.style.width = `${size}px`;
+        circle.style.height = `${size}px`;
+        circle.style.left = `${x - size / 2}px`;
+        circle.style.top = `${y - size / 2}px`;
+        circle.style.borderWidth = `${1.5 / screenZoom}px`;
+    }
     circle.style.display = 'block';
+}
+
+function updateNativeCursor(payload) {
+    const validDimensions = Number.isInteger(payload.width) && payload.width > 0 && payload.width <= 512
+        && Number.isInteger(payload.height) && payload.height > 0 && payload.height <= 512;
+    const validHotspot = Number.isInteger(payload.hotspotX) && Number.isInteger(payload.hotspotY)
+        && payload.hotspotX >= 0 && payload.hotspotY >= 0
+        && payload.hotspotX < payload.width && payload.hotspotY < payload.height;
+    if (!payload.available || !validDimensions || !validHotspot
+        || typeof payload.image !== 'string' || payload.image.length > 98304
+        || !payload.image.startsWith('data:image/png;base64,')) {
+        nativeCursor = null;
+        cursorImageGeneration++;
+        const cursor = document.getElementById('remoteCursorCircle');
+        cursor.classList.remove('native-cursor');
+        cursor.style.backgroundImage = '';
+        updateCursorDisplay();
+        return;
+    }
+
+    const generation = ++cursorImageGeneration;
+    const image = new Image();
+    image.onload = () => {
+        if (generation !== cursorImageGeneration) return;
+        nativeCursor = {
+            width: payload.width,
+            height: payload.height,
+            hotspotX: payload.hotspotX,
+            hotspotY: payload.hotspotY,
+        };
+        const cursor = document.getElementById('remoteCursorCircle');
+        cursor.classList.add('native-cursor');
+        cursor.style.backgroundImage = `url("${payload.image}")`;
+        updateCursorDisplay();
+    };
+    image.onerror = () => {
+        if (generation !== cursorImageGeneration) return;
+        nativeCursor = null;
+        const cursor = document.getElementById('remoteCursorCircle');
+        cursor.classList.remove('native-cursor');
+        cursor.style.backgroundImage = '';
+        updateCursorDisplay();
+    };
+    image.src = payload.image;
 }
 
 function getVideoContentRect() {
@@ -1843,12 +1906,22 @@ function setupMouseEvents() {
         cachedRect = getVideoContentRect();
     });
 
+    remoteVideo.addEventListener('mouseleave', () => {
+        remoteVideo.classList.remove('control-cursor');
+    });
+
     remoteVideo.addEventListener('mousemove', (e) => {
-        if (!isConnected || Date.now() < ignoreMouseUntil) return;
+        if (!isConnected || Date.now() < ignoreMouseUntil) {
+            remoteVideo.classList.remove('control-cursor');
+            return;
+        }
         cachedRect = getVideoContentRect();
         cachedRect.right = cachedRect.left + cachedRect.width;
         cachedRect.bottom = cachedRect.top + cachedRect.height;
-        if (!cachedRect.width || !cachedRect.height || !isInsideVideo(e.clientX, e.clientY)) return;
+        const controlsRemoteContent = cachedRect.width > 0 && cachedRect.height > 0
+            && isInsideVideo(e.clientX, e.clientY);
+        remoteVideo.classList.toggle('control-cursor', controlsRemoteContent);
+        if (!controlsRemoteContent) return;
         const coords = coordsFromClient(e.clientX, e.clientY);
         lastMouseX = coords.screenX;
         lastMouseY = coords.screenY;
@@ -1866,7 +1939,10 @@ function setupMouseEvents() {
         cachedRect = getVideoContentRect();
         cachedRect.right = cachedRect.left + cachedRect.width;
         cachedRect.bottom = cachedRect.top + cachedRect.height;
-        if (!cachedRect.width || !cachedRect.height || !isInsideVideo(e.clientX, e.clientY)) return;
+        const controlsRemoteContent = cachedRect.width > 0 && cachedRect.height > 0
+            && isInsideVideo(e.clientX, e.clientY);
+        remoteVideo.classList.toggle('control-cursor', controlsRemoteContent);
+        if (!controlsRemoteContent) return;
         const coords = coordsFromClient(e.clientX, e.clientY);
         lastMouseX = coords.screenX;
         lastMouseY = coords.screenY;

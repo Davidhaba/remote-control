@@ -1710,6 +1710,20 @@ body:not(.screen-active) #screenHeader {
     box-shadow: 0 0 12px rgba(99, 211, 177, 0.28);
 }
 
+#remoteCursorCircle.native-cursor {
+    border: 0;
+    border-radius: 0;
+    background-color: transparent;
+    background-position: 0 0;
+    background-repeat: no-repeat;
+    background-size: 100% 100%;
+    box-shadow: none;
+}
+
+#remoteVideo.control-cursor {
+    cursor: none;
+}
+
 .connection-overlay-card {
     padding: 24px 20px;
     text-align: left;

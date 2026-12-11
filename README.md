@@ -8,6 +8,7 @@ The relay serves the website and exchanges invitation-authentication and WebRTC 
 
 - H.264 screen streaming with Desktop Duplication capture and hardware encoding through NVENC, QSV, AMF, or Media Foundation, depending on hardware and drivers. Software x264 is available as a fallback.
 - Separate data channels for mouse movement and reliable keyboard/button events, with automatic release of held inputs on disconnect.
+- Native Windows cursor appearance is sent separately from video and positioned locally by the browser, avoiding duplicate cursors and video-encoding latency.
 - Physical keyboard input, Unicode text, mouse dragging, and touch controls.
 - Windows system audio through WASAPI and Opus.
 - Adjustable quality, frame rate, and bitrate, with packet recovery and network adaptation.
@@ -106,10 +107,12 @@ For an independent deployment, configure its TURN service through `RTC_ICE_SERVE
 
 ## Build a Windows release
 
-Build on 64-bit Windows with the .NET 10 SDK, Rust 1.85 or later with the Windows MSVC build tools, Python 3.13+, and a 64-bit Windows FFmpeg distribution with screen-capture support and H.264 encoders. For a combined x64/x86 release, install both Rust targets (`rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc`). The build automatically downloads a pinned 32-bit FFmpeg distribution when no local override is available:
+Build on 64-bit Windows with the .NET 10 SDK, Rust 1.85 or later with the Windows MSVC build tools, Python 3.13+, and a 64-bit Windows FFmpeg distribution with screen-capture support and H.264 encoders. The script finds FFmpeg on PATH, in `tools/ffmpeg-x64`, in a previous package under `.build`, or in `release/RemoteControlHost`. It also finds an existing Rust installation on PATH or the local toolchain under `.build/opaque-toolchain/rustup-home`; when using the local toolchain, it configures its PATH, `CARGO_HOME`, and `RUSTUP_HOME` for the build. The local Rust targets must already be installed. For a combined x64/x86 release, install both Rust targets (`rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc`). The build automatically downloads a pinned 32-bit FFmpeg distribution when no local override is available:
 
 ```powershell
 python build_host.py
+# For a local, unsigned package with a version in its filename:
+python build_host.py --unsigned --versioned-output
 # Or specify both FFmpeg executables explicitly:
 python build_host.py --ffmpeg C:\Tools\ffmpeg-x64\bin\ffmpeg.exe --ffmpeg-x86 C:\Tools\ffmpeg-x86\bin\ffmpeg.exe
 # For a local package when the signing private key is unavailable:
@@ -158,7 +161,9 @@ By default, `build_host.py` generates version resources through `tools/windows_v
 
 If `release/RemoteControlCertificate.crt` exists, its matching private key must be available in `Cert:\CurrentUser\My`. Without an existing CRT, the build reuses a valid `CN=Remote Control Server` code-signing certificate or creates a self-signed certificate. A missing key, expired certificate, or signing error stops the build.
 
-Set `RC_SIGNING_THUMBPRINT` to select a different code-signing certificate. Independent builds require their own signing key; the public CRT cannot be used to sign files. Only the public certificate is exported, and trusted certificate stores are not modified automatically. Signatures are not timestamped, so their validity depends on the certificate's validity period.
+To create a replacement signing certificate with an exportable private key, run `.\tools\setup_release_signing.ps1` from PowerShell. It asks for a PFX password, installs the certificate for the current Windows user, saves an encrypted PFX backup under `%LOCALAPPDATA%\RemoteControlHost\signing`, backs up the old public CRT there, and updates `release/RemoteControlCertificate.crt`. The user-level `RC_SIGNING_THUMBPRINT` is set so normal release builds select this certificate and sign automatically. Then run `python build_host.py --versioned-output`. Back up the PFX and password separately; never commit or publish the PFX. Users who trusted the previous self-signed certificate must install the replacement public certificate.
+
+Set `RC_SIGNING_THUMBPRINT` to select a different code-signing certificate. Independent builds require their own signing key; the public CRT cannot be used to sign files. Only the public certificate is included in releases; the password-protected PFX backup remains outside the repository. Signatures are not timestamped, so their validity depends on the certificate's validity period.
 
 ### Publish release assets
 

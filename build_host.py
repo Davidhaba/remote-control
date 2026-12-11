@@ -45,6 +45,25 @@ def require_architecture(path, architecture):
         raise ValueError(f'{path} must be a Windows {architecture} executable')
 
 
+def default_ffmpeg_x64():
+    configured = os.environ.get('FFMPEG_X64')
+    if configured:
+        return configured
+    on_path = shutil.which('ffmpeg')
+    if on_path:
+        return on_path
+    candidates = [
+        ROOT / 'tools/ffmpeg-x64/bin/ffmpeg.exe',
+        *sorted(
+            (ROOT / '.build').glob('RemoteControlHost_x64*/ffmpeg.exe'),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        ),
+        ROOT / 'release/RemoteControlHost/ffmpeg.exe',
+    ]
+    return next((str(path) for path in candidates if path.is_file()), None)
+
+
 def default_ffmpeg_x86():
     configured = os.environ.get('FFMPEG_X86')
     if configured:
@@ -53,6 +72,24 @@ def default_ffmpeg_x86():
         ROOT / 'tools/ffmpeg-x86/bin/ffmpeg.exe',
         ROOT / 'release/RemoteControlHost/x86/ffmpeg.exe',
     ) if path.is_file()), None)
+
+
+def _configure_rust_toolchain(build, env):
+    cargo = shutil.which('cargo', path=env.get('PATH'))
+    if cargo:
+        return cargo
+
+    rustup_home = Path(env.get('RUSTUP_HOME') or build / 'opaque-toolchain' / 'rustup-home')
+    toolchain_bin = rustup_home / 'toolchains' / 'stable-x86_64-pc-windows-msvc' / 'bin'
+    local_cargo = toolchain_bin / 'cargo.exe'
+    if not local_cargo.is_file():
+        return None
+
+    env['PATH'] = str(toolchain_bin) + os.pathsep + env.get('PATH', '')
+    env.setdefault('CARGO_HOME', str(build / 'opaque-toolchain' / 'cargo-home'))
+    env.setdefault('RUSTUP_HOME', str(rustup_home))
+    return str(local_cargo)
+
 
 @contextmanager
 def release_lock(build):
@@ -176,8 +213,8 @@ def add_file_to_zip(archive, path, archive_name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--ffmpeg', '--ffmpeg-x64', dest='ffmpeg', default=shutil.which('ffmpeg'),
-                        help='Path to the 64-bit FFmpeg executable (default: PATH)')
+    parser.add_argument('--ffmpeg', '--ffmpeg-x64', dest='ffmpeg', default=default_ffmpeg_x64(),
+                        help='Path to 64-bit FFmpeg (default: FFMPEG_X64, PATH, or local build files)')
     parser.add_argument('--ffmpeg-x86', default=default_ffmpeg_x86(),
                         help='32-bit FFmpeg override; otherwise discover locally or download the pinned build')
     parser.add_argument('--x64-only', action='store_true', help='Build only the 64-bit host instead of both architectures')
@@ -213,14 +250,16 @@ def main():
     if args.prepare_dependencies:
         print('FFmpeg dependencies ready for: ' + ', '.join(encoders), flush=True)
         return
-    cargo = shutil.which('cargo')
-    if not cargo:
-        parser.error('Install Rust 1.85 or later and add cargo to PATH to build the OPAQUE host helper.')
     build, release = ROOT / '.build', ROOT / 'release'
-    build.mkdir(exist_ok=True)
-    release.mkdir(exist_ok=True)
     env = dict(os.environ, DOTNET_CLI_HOME=str(build / 'dotnet'), DOTNET_CLI_TELEMETRY_OPTOUT='1',
                DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1', DOTNET_GENERATE_ASPNET_CERTIFICATE='false')
+    cargo = _configure_rust_toolchain(build, env)
+    if not cargo:
+        parser.error(
+            'Install Rust 1.85 or later and add cargo to PATH, or place the local toolchain under '
+            '.build\\opaque-toolchain\\rustup-home\\toolchains\\stable-x86_64-pc-windows-msvc.')
+    build.mkdir(exist_ok=True)
+    release.mkdir(exist_ok=True)
     with release_lock(build), tempfile.TemporaryDirectory(prefix='publish-', dir=build) as temp:
         temporary = Path(temp)
         counter = release / 'build_number.txt'
@@ -301,7 +340,7 @@ def main():
             'Extract the whole ZIP before starting the host.\n' + startup +
             'Keep each host with opaque-server.exe, its matching ffmpeg.exe, and any DLLs in the same folder.\n'
             'Python and a separate .NET installation are not required.\n'
-            'Default relay: https://remote-control-ee7w.onrender.com\n'
+            'Default relay: -ee7w.onrender.com\n'
             'The host window opens automatically and shows the connection password. Share it separately from invitation links.\n'
             'Use --password TEXT to set a custom connection password before startup; otherwise a new random 12-character password is generated each run.\n'
             'The browser verifies the invitation and host password through OPAQUE; the relay does not receive the password in plain text.\n'
