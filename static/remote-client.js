@@ -1,12 +1,29 @@
 document.addEventListener('gesturestart', event => event.preventDefault(), { passive: false });
 document.addEventListener('gesturechange', event => event.preventDefault(), { passive: false });
 document.addEventListener('gestureend', event => event.preventDefault(), { passive: false });
+function isTrustedLocalHostname(hostname) {
+    const name = String(hostname || '').toLowerCase();
+    if (name === 'localhost' || name === '127.0.0.1' || name === '[::1]') return true;
+    const ipv4 = name.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+        const octets = ipv4.slice(1).map(Number);
+        if (octets.some(octet => octet > 255)) return false;
+        return octets[0] === 10
+            || octets[0] === 127
+            || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)
+            || (octets[0] === 192 && octets[1] === 168)
+            || (octets[0] === 169 && octets[1] === 254);
+    }
+    return /^\[?(fc|fd)[0-9a-f:]*\]?$/i.test(name)
+        || /^\[?fe[89ab][0-9a-f:]*\]?$/i.test(name);
+}
+
 function resolveRelayOrigin() {
     const url = new URL(window.RC_RELAY_ORIGIN || location.origin, location.href);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password
         || url.pathname !== '/' || url.search || url.hash
-        || (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
-        throw new Error('The relay must be configured with a secure HTTP(S) origin.');
+        || (url.protocol !== 'https:' && !isTrustedLocalHostname(url.hostname))) {
+        throw new Error('The relay must use HTTPS, or HTTP on localhost/private LAN addresses.');
     }
     return url.origin;
 }
@@ -796,11 +813,90 @@ function renderSavedInvitations() {
 
 async function createSdpAuthenticationTag(type, sessionId, sdp, opaqueSessionKey = activeSessionKey) {
     if (typeof opaqueSessionKey !== 'string') throw new Error('The invitation session key is unavailable.');
-    const key = await crypto.subtle.importKey(
-        'raw', decodeBase64Url(opaqueSessionKey), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
     const message = new TextEncoder().encode(`remote-control/sdp/v1|${type}|${sessionId}|${sdp}`);
-    const signature = new Uint8Array(await crypto.subtle.sign('HMAC', key, message));
+    const keyBytes = decodeBase64Url(opaqueSessionKey);
+    let signature;
+    if (crypto.subtle?.importKey) {
+        const key = await crypto.subtle.importKey(
+            'raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+        signature = new Uint8Array(await crypto.subtle.sign('HMAC', key, message));
+    } else {
+        signature = hmacSha256(keyBytes, message);
+    }
     return btoa(String.fromCharCode(...signature)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function sha256(bytes) {
+    const constants = new Uint32Array([
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]);
+    const state = new Uint32Array([
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    const rotate = (value, count) => (value >>> count) | (value << (32 - count));
+    const paddedLength = Math.ceil((bytes.length + 9) / 64) * 64;
+    const padded = new Uint8Array(paddedLength);
+    padded.set(bytes);
+    padded[bytes.length] = 0x80;
+    const view = new DataView(padded.buffer);
+    const bits = bytes.length * 8;
+    view.setUint32(paddedLength - 8, Math.floor(bits / 0x100000000));
+    view.setUint32(paddedLength - 4, bits >>> 0);
+    const words = new Uint32Array(64);
+    for (let offset = 0; offset < paddedLength; offset += 64) {
+        for (let index = 0; index < 16; index++) words[index] = view.getUint32(offset + index * 4);
+        for (let index = 16; index < 64; index++) {
+            const x = words[index - 15];
+            const y = words[index - 2];
+            const s0 = rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3);
+            const s1 = rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10);
+            words[index] = (words[index - 16] + s0 + words[index - 7] + s1) >>> 0;
+        }
+        let a = state[0], b = state[1], c = state[2], d = state[3];
+        let e = state[4], f = state[5], g = state[6], h = state[7];
+        for (let index = 0; index < 64; index++) {
+            const sum1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
+            const choose = (e & f) ^ (~e & g);
+            const temp1 = (h + sum1 + choose + constants[index] + words[index]) >>> 0;
+            const sum0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
+            const majority = (a & b) ^ (a & c) ^ (b & c);
+            const temp2 = (sum0 + majority) >>> 0;
+            h = g; g = f; f = e; e = (d + temp1) >>> 0;
+            d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+        }
+        state[0] = (state[0] + a) >>> 0; state[1] = (state[1] + b) >>> 0;
+        state[2] = (state[2] + c) >>> 0; state[3] = (state[3] + d) >>> 0;
+        state[4] = (state[4] + e) >>> 0; state[5] = (state[5] + f) >>> 0;
+        state[6] = (state[6] + g) >>> 0; state[7] = (state[7] + h) >>> 0;
+    }
+    const output = new Uint8Array(32);
+    const outputView = new DataView(output.buffer);
+    state.forEach((value, index) => outputView.setUint32(index * 4, value));
+    return output;
+}
+
+function hmacSha256(key, message) {
+    const blockSize = 64;
+    let keyBytes = key;
+    if (keyBytes.length > blockSize) keyBytes = sha256(keyBytes);
+    const inner = new Uint8Array(blockSize + message.length);
+    const outer = new Uint8Array(blockSize + 32);
+    for (let index = 0; index < blockSize; index++) {
+        const value = keyBytes[index] || 0;
+        inner[index] = value ^ 0x36;
+        outer[index] = value ^ 0x5c;
+    }
+    inner.set(message, blockSize);
+    outer.set(sha256(inner), blockSize);
+    return sha256(outer);
 }
 
 async function verifySdpAuthenticationTag(type, sessionId, sdp, tag, opaqueSessionKey = activeSessionKey) {
@@ -1024,7 +1120,35 @@ function endHeaderDrag() {
     headerDragState.active = false;
 }
 
+function applyInvitationFromLocation() {
+    const invitationToken = new URLSearchParams(location.hash.slice(1)).get('invite');
+    if (!invitationToken) return false;
+    const input = document.getElementById('invitationInput');
+    const info = document.getElementById('invitationInfo');
+    if (!input || !info) return false;
+
+    history.replaceState(null, '', `${location.pathname}${location.search}`);
+    input.value = invitationToken;
+    try {
+        const invitation = parseInvitation(invitationToken);
+        const hostName = invitation.hostName || invitation.hostId;
+        const expiry = invitation.expiresAtUtc
+            ? new Date(invitation.expiresAtUtc).toLocaleString()
+            : null;
+        info.textContent = `Invitation for ${hostName}. ${expiry
+            ? `First use by ${expiry}.`
+            : invitation.oneTime
+                ? 'One-time invitation; reconnect availability is controlled by the host.'
+                : 'Valid until the owner revokes it.'} Select Connect to continue.`;
+    } catch (error) {
+        info.textContent = error.message;
+    }
+    input.focus({ preventScroll: true });
+    return true;
+}
+
 window.addEventListener('load', () => {
+    applyInvitationFromLocation();
     setTouchInputMode(getStoredTouchInputMode());
     setupMouseEvents();
     const bottomPanel = document.getElementById('bottomPanel');
@@ -1032,6 +1156,8 @@ window.addEventListener('load', () => {
         bottomPanel.classList.remove('is-open');
         bottomPanel.setAttribute('aria-hidden', 'true');
     }
+    const releaseModifiers = document.getElementById('releaseVirtualModifiersButton');
+    if (releaseModifiers) releaseModifiers.hidden = true;
     const rightPanel = document.getElementById('rightPanel');
     if (rightPanel && !rightPanel.classList.contains('collapsed')) {
         rightPanel.classList.add('collapsed');
@@ -1093,33 +1219,12 @@ window.addEventListener('load', () => {
     window.addEventListener('resize', () => {
         updateHeaderWidth();
     });
-    const invitationToken = new URLSearchParams(location.hash.slice(1)).get('invite');
-    if (invitationToken) {
-        history.replaceState(null, '', `${location.pathname}${location.search}`);
-        const input = document.getElementById('invitationInput');
-        if (input) {
-            input.value = invitationToken;
-            try {
-                const invitation = parseInvitation(invitationToken);
-                const hostName = invitation.hostName || invitation.hostId;
-                const expiry = invitation.expiresAtUtc
-                    ? new Date(invitation.expiresAtUtc).toLocaleString()
-                    : 'the owner cancels it';
-                document.getElementById('invitationInfo').textContent =
-                    `Invitation for ${hostName}. ${invitation.expiresAtUtc
-                        ? `First use by ${expiry}.`
-                        : invitation.oneTime
-                            ? 'One-time invitation; reconnect availability is controlled by the host.'
-                            : 'Valid until the owner revokes it.'} Select Connect to continue.`;
-            } catch (error) {
-                document.getElementById('invitationInfo').textContent = error.message;
-            }
-        }
-    }
     renderSavedInvitations();
     accountRefresh();
     updateHeaderWidth();
 });
+
+window.addEventListener('hashchange', applyInvitationFromLocation);
 
 function showSetupModal() {
     document.getElementById('setupModal').classList.add('active');
@@ -1352,6 +1457,12 @@ async function failWebRTCConnection(statusMessage, overlayMessage) {
     statusDiv.className = 'status error';
     statusDiv.textContent = statusMessage;
     showConnectionOverlay('Connection failed', overlayMessage);
+    
+    const invitationButton = document.getElementById('invitationConnectButton');
+    if (invitationButton) invitationButton.disabled = false;
+    const invitationInfo = document.getElementById('invitationInfo');
+    if (invitationInfo) invitationInfo.textContent = '';
+
     apiFetch('/api/disconnect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1479,8 +1590,8 @@ function resetControlPanels() {
     buttons.forEach(btn => btn.classList.remove('active'));
     const tabs = document.querySelectorAll('.panel-tab');
     tabs.forEach(el => el.classList.remove('active'));
-    const defaultButton = document.querySelector('.panel-toolbar button[data-tab="mouse"]');
-    const defaultTab = document.getElementById('panel-mouse');
+    const defaultButton = document.querySelector('.panel-toolbar button[data-tab="textinput"]');
+    const defaultTab = document.getElementById('panel-textinput');
     if (defaultButton) defaultButton.classList.add('active');
     if (defaultTab) defaultTab.classList.add('active');
     setTouchInputMode(getStoredTouchInputMode());
@@ -1770,10 +1881,12 @@ socket.on('session_ready', async (data) => {
         statusDiv.textContent = 'Connecting via WebRTC...';
         await startWebRTCSession();
     } catch (e) {
+        console.error('Could not start WebRTC connection', e);
         if (statusDiv) {
             statusDiv.className = 'status error';
             statusDiv.textContent = e.message || 'Error starting WebRTC session';
         }
+        retryInProgress = false;
         await failWebRTCConnection('Could not start the connection.', e.message || 'Retry to reconnect.');
     }
 });
@@ -2281,15 +2394,18 @@ function setupMouseEvents() {
 
 function setupKeyboardInput() {
     setupDesktopKeyboard();
+    setupVirtualKeyboard();
 }
 
 function setupDesktopKeyboard() {
     const input = document.getElementById('keyboardInput');
     if (!input || input.dataset.setup) return;
     input.dataset.setup = 'true';
-    const isRemoteTarget = target => target === input || target === document.getElementById('remoteVideo');
+    const isVirtualKeyTarget = target => Boolean(target.closest?.('.virtual-key'));
+    const isDirectInputTarget = target => target === input || target === document.getElementById('remoteVideo');
+    const isRemoteTarget = target => isDirectInputTarget(target) || isVirtualKeyTarget(target);
     document.addEventListener('keydown', event => {
-        if (!isConnected || !isRemoteTarget(event.target) || event.isComposing) return;
+        if (!isConnected || !isDirectInputTarget(event.target) || event.isComposing) return;
         // Virtual keyboards use input/composition events; physical keys retain their position and modifiers.
         if (!event.code || event.code === 'Unidentified') {
             if (event.key === 'Backspace' || event.key === 'Enter') {
@@ -2330,6 +2446,118 @@ function setupDesktopKeyboard() {
     });
 }
 
+const VIRTUAL_MODIFIERS = new Set([
+    'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight',
+]);
+
+const VIRTUAL_KEYBOARD_BLOCKS = [
+    {
+        className: 'keyboard-main',
+        rows: [
+            [['Escape', 'Esc'], ['F1', 'F1'], ['F2', 'F2'], ['F3', 'F3'], ['F4', 'F4'],
+                ['F5', 'F5'], ['F6', 'F6'], ['F7', 'F7'], ['F8', 'F8'], ['F9', 'F9'],
+                ['F10', 'F10'], ['F11', 'F11'], ['F12', 'F12'], ['PrintScreen', 'PrtSc'],
+                ['ScrollLock', 'ScrLk'], ['Pause', 'Pause']],
+            [['Backquote', '`'], ['Digit1', '1'], ['Digit2', '2'], ['Digit3', '3'], ['Digit4', '4'],
+                ['Digit5', '5'], ['Digit6', '6'], ['Digit7', '7'], ['Digit8', '8'], ['Digit9', '9'],
+                ['Digit0', '0'], ['Minus', '-'], ['Equal', '='], ['Backspace', 'Backspace', 2]],
+            [['Tab', 'Tab', 1.5], ['KeyQ', 'Q'], ['KeyW', 'W'], ['KeyE', 'E'], ['KeyR', 'R'],
+                ['KeyT', 'T'], ['KeyY', 'Y'], ['KeyU', 'U'], ['KeyI', 'I'], ['KeyO', 'O'],
+                ['KeyP', 'P'], ['BracketLeft', '['], ['BracketRight', ']'], ['Backslash', '\\', 1.5]],
+            [['CapsLock', 'Caps Lock', 1.8], ['KeyA', 'A'], ['KeyS', 'S'], ['KeyD', 'D'], ['KeyF', 'F'],
+                ['KeyG', 'G'], ['KeyH', 'H'], ['KeyJ', 'J'], ['KeyK', 'K'], ['KeyL', 'L'],
+                ['Semicolon', ';'], ['Quote', "'"], ['Enter', 'Enter', 2.2]],
+            [['ShiftLeft', 'Shift', 2.2], ['KeyZ', 'Z'], ['KeyX', 'X'], ['KeyC', 'C'], ['KeyV', 'V'],
+                ['KeyB', 'B'], ['KeyN', 'N'], ['KeyM', 'M'], ['Comma', ','], ['Period', '.'],
+                ['Slash', '/'], ['ShiftRight', 'Shift', 2.8]],
+            [['ControlLeft', 'Ctrl', 1.4], ['MetaLeft', 'Win', 1.2], ['AltLeft', 'Alt', 1.2],
+                ['Space', 'Space', 6.2], ['AltRight', 'Alt', 1.2], ['MetaRight', 'Win', 1.2],
+                ['ContextMenu', 'Menu', 1.2], ['ControlRight', 'Ctrl', 1.4]],
+        ],
+    },
+    {
+        className: 'keyboard-navigation',
+        rows: [
+            [['Insert', 'Ins'], ['Home', 'Home'], ['PageUp', 'PgUp']],
+            [['Delete', 'Del'], ['End', 'End'], ['PageDown', 'PgDn']],
+            [],
+            [['ArrowUp', '▲', 1]],
+            [['ArrowLeft', '◀'], ['ArrowDown', '▼'], ['ArrowRight', '▶']],
+        ],
+    },
+    {
+        className: 'keyboard-numpad',
+        rows: [
+            [['NumLock', 'Num'], ['NumpadDivide', '/'], ['NumpadMultiply', '*'], ['NumpadSubtract', '-']],
+            [['Numpad7', '7'], ['Numpad8', '8'], ['Numpad9', '9'], ['NumpadAdd', '+']],
+            [['Numpad4', '4'], ['Numpad5', '5'], ['Numpad6', '6']],
+            [['Numpad1', '1'], ['Numpad2', '2'], ['Numpad3', '3'], ['NumpadEnter', 'Enter']],
+            [['Numpad0', '0', 2], ['NumpadDecimal', '.']],
+        ],
+    },
+];
+
+function setupVirtualKeyboard() {
+    const keyboard = document.getElementById('virtualKeyboard');
+    if (!keyboard || keyboard.childElementCount) return;
+    for (const block of VIRTUAL_KEYBOARD_BLOCKS) {
+        const section = document.createElement('div');
+        section.className = `virtual-keyboard-block ${block.className}`;
+        for (const row of block.rows) {
+            const rowElement = document.createElement('div');
+            rowElement.className = 'virtual-keyboard-row';
+            for (const [code, label, units = 1] of row) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'virtual-key';
+                if (VIRTUAL_MODIFIERS.has(code)) button.classList.add('modifier-key');
+                button.dataset.code = code;
+                button.style.setProperty('--key-units', units);
+                button.textContent = label;
+                button.setAttribute('aria-label', `${label} key${VIRTUAL_MODIFIERS.has(code) ? ', toggle modifier' : ''}`);
+                button.setAttribute('aria-pressed', 'false');
+                button.addEventListener('click', event => pressVirtualKey(code, event.currentTarget));
+                rowElement.append(button);
+            }
+            section.append(rowElement);
+        }
+        keyboard.append(section);
+    }
+}
+
+function pressVirtualKey(code, button) {
+    if (!isConnected || !webrtcReady) return;
+    if (!VIRTUAL_MODIFIERS.has(code)) {
+        sendKey(code);
+        return;
+    }
+    const active = pressedKeys.has(code);
+    if (sendCommand({ type: active ? 'key_up' : 'key_down', code })) {
+        if (active) pressedKeys.delete(code);
+        else pressedKeys.add(code);
+        updateVirtualModifierButtons();
+    }
+}
+
+function updateVirtualModifierButtons() {
+    document.querySelectorAll('.virtual-key.modifier-key').forEach(button => {
+        const active = pressedKeys.has(button.dataset.code);
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
+    });
+}
+
+function releaseVirtualKeyboardModifiers() {
+    let changed = false;
+    for (const code of VIRTUAL_MODIFIERS) {
+        if (!pressedKeys.has(code)) continue;
+        sendCommand({ type: 'key_up', code }, { allowWhenDisabled: true });
+        pressedKeys.delete(code);
+        changed = true;
+    }
+    if (changed) updateVirtualModifierButtons();
+}
+
 function releaseAllInputs() {
     pointerSender.clear();
     pressedKeys.clear();
@@ -2338,6 +2566,7 @@ function releaseAllInputs() {
     touchpadHold = null;
     touchGesture = null;
     pinchGesture = null;
+    updateVirtualModifierButtons();
     const channel = webrtcChannel;
     if (channel?.readyState === 'open') {
         try {
@@ -2559,6 +2788,8 @@ function showKeyboardPanelTab(tabName) {
 
     clearTimeout(keyboardTabSwitchTimer);
     buttons.forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tabName));
+    const releaseModifiers = document.getElementById('releaseVirtualModifiersButton');
+    if (releaseModifiers) releaseModifiers.hidden = tabName !== 'keyboard';
     if (currentTab) currentTab.classList.remove('active');
     tabs.forEach(tab => tab.setAttribute('aria-hidden', String(tab !== targetTab)));
 
@@ -2620,12 +2851,6 @@ function updateHeaderWidth() {
     const totalHeaderWidth = contentWidth + hideBtnWidth;
     const maxWidth = Math.max(0, Math.min(totalHeaderWidth, viewportWidth));
     header.style.setProperty('--header-width', `${maxWidth}px`);
-}
-
-function sendMouseClick(button) {
-    const x = lastMouseX / Math.max(1, screenWidth);
-    const y = lastMouseY / Math.max(1, screenHeight);
-    sendCommand({ type: 'mouse_click', button, x, y, normalized: true });
 }
 
 let isFullscreen = false;

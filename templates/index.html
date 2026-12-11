@@ -274,28 +274,20 @@
 
         <div class="bottom-panel" id="bottomPanel" aria-hidden="true">
             <div class="panel-toolbar">
-                <button class="btn btn-ghost active" data-tab="mouse"
-                    onclick="showKeyboardPanelTab('mouse')">Mouse</button>
+                <button class="btn btn-ghost active" data-tab="textinput"
+                    onclick="showKeyboardPanelTab('textinput')">Text input</button>
                 <button class="btn btn-ghost" data-tab="keyboard"
                     onclick="showKeyboardPanelTab('keyboard')">Keyboard</button>
-                <button class="btn btn-ghost" data-tab="navigation"
-                    onclick="showKeyboardPanelTab('navigation')">Navigation</button>
+                <button type="button" class="btn btn-ghost virtual-key-release"
+                    id="releaseVirtualModifiersButton"
+                    onclick="releaseVirtualKeyboardModifiers()" hidden>
+                    <i class="fa fa-undo" aria-hidden="true"></i> Release modifiers
+                </button>
             </div>
             <div class="panel-content">
-                <div class="panel-tab active" id="panel-mouse">
+                <div class="panel-tab active" id="panel-textinput">
                     <div class="control-section">
-                        <div class="control-title"><i class="fa fa-mouse-pointer"></i> Mouse</div>
-                        <div class="mouse-grid">
-                            <button class="big-btn" title="Left click" onclick="sendMouseClick('left')">Left</button>
-                            <button class="big-btn" title="Middle click"
-                                onclick="sendMouseClick('middle')">Middle</button>
-                            <button class="big-btn" title="Right click" onclick="sendMouseClick('right')">Right</button>
-                        </div>
-                    </div>
-                </div>
-                <div class="panel-tab" id="panel-keyboard">
-                    <div class="control-section">
-                        <div class="control-title"><i class="fa fa-keyboard-o"></i> Keyboard</div>
+                        <div class="control-title"><i class="fa fa-keyboard-o"></i> Text input</div>
                         <div class="kbd-area">
                             <input type="text" id="keyboardInput" class="keyboard-input" placeholder="Click to type..."
                                 autocomplete="off">
@@ -310,15 +302,10 @@
                         </div>
                     </div>
                 </div>
-                <div class="panel-tab" id="panel-navigation">
-                    <div class="control-section">
-                        <div class="control-title"><i class="fa fa-location-arrow"></i> Navigation</div>
-                        <div class="info-row">
-                            <button class="btn btn-ghost" onclick="sendKey('up')">↑</button>
-                            <button class="btn btn-ghost" onclick="sendKey('down')">↓</button>
-                            <button class="btn btn-ghost" onclick="sendKey('left')">←</button>
-                            <button class="btn btn-ghost" onclick="sendKey('right')">→</button>
-                        </div>
+                <div class="panel-tab" id="panel-keyboard">
+                    <div class="virtual-keyboard-scroll" tabindex="0"
+                        aria-label="Virtual PC keyboard. Scroll horizontally to reach every key.">
+                        <div class="virtual-keyboard" id="virtualKeyboard"></div>
                     </div>
                 </div>
             </div>
