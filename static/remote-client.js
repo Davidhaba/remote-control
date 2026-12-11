@@ -1612,10 +1612,6 @@ async function startWebRTCSession() {
     pc.addTransceiver('audio', { direction: 'recvonly' });
     const remoteVideo = document.getElementById('remoteVideo');
     const updateVideoSize = () => {
-        if (!latestHostInfo) {
-            screenWidth = remoteVideo.videoWidth || screenWidth;
-            screenHeight = remoteVideo.videoHeight || screenHeight;
-        }
         window.dispatchEvent(new Event('resize'));
     };
     remoteVideo.onloadedmetadata = updateVideoSize;
@@ -2030,13 +2026,13 @@ function setupMouseEvents() {
     const ensureCursorVisible = () => {
         const media = getMediaLayout();
         if (!media) return;
-        const video = document.getElementById('remoteVideo');
-        const contentWidth = video?.videoWidth || screenWidth;
-        const contentHeight = video?.videoHeight || screenHeight;
-        screenOffsetX = media.areaWidth / 2
-            - (media.left + lastMouseX * media.width / Math.max(1, contentWidth)) * screenZoom;
-        screenOffsetY = media.areaHeight / 2
-            - (media.top + lastMouseY * media.height / Math.max(1, contentHeight)) * screenZoom;
+        const offset = RemoteCore.centeredViewportOffset(
+            media,
+            lastMouseX / Math.max(1, screenWidth),
+            lastMouseY / Math.max(1, screenHeight),
+            screenZoom);
+        screenOffsetX = offset.x;
+        screenOffsetY = offset.y;
         applyScreenTransform();
     };
     window.addEventListener('resize', () => {

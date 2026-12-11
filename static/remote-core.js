@@ -21,6 +21,13 @@
         };
     }
 
+    function centeredViewportOffset(media, normalizedX, normalizedY, zoom) {
+        return {
+            x: media.areaWidth / 2 - (media.left + normalizedX * media.width) * zoom,
+            y: media.areaHeight / 2 - (media.top + normalizedY * media.height) * zoom,
+        };
+    }
+
     function summarizeStats(report, previous) {
         const entries = Array.from(report.values());
         const inbound = entries.find(stat => stat.type === 'inbound-rtp' && (stat.kind === 'video' || stat.mediaType === 'video'));
@@ -86,7 +93,7 @@
             },
         };
     }
-    const api = { videoContentRect, remotePoint, summarizeStats, createPointerSender };
+    const api = { videoContentRect, remotePoint, centeredViewportOffset, summarizeStats, createPointerSender };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else root.RemoteCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);
