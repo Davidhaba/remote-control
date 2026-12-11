@@ -591,7 +591,7 @@ async function saveCloudInvitation(invitation) {
                 invitation_id: invitation.invitationId,
                 host_id: invitation.hostId,
                 host_name: invitation.hostName || invitation.hostId,
-                expires_at: invitation.expiresAtUtc || null,
+                expires_at: null,
                 ciphertext: encrypted.ciphertext,
                 nonce: encrypted.nonce,
             }),
@@ -602,7 +602,7 @@ async function saveCloudInvitation(invitation) {
             invitation_id: invitation.invitationId,
             host_id: invitation.hostId,
             host_name: invitation.hostName || invitation.hostId,
-            expires_at: invitation.expiresAtUtc || null,
+            expires_at: null,
             ciphertext: encrypted.ciphertext,
             nonce: encrypted.nonce,
         }, ...cloudInvitations.filter(item => item.invitation_id !== invitation.invitationId)];
@@ -686,7 +686,6 @@ function saveSavedInvitation(invitation) {
         hostId: invitation.hostId,
         hostName: invitation.hostName || invitation.hostId,
         invitationId: invitation.invitationId,
-        expiresAtUtc: invitation.expiresAtUtc || null,
         oneTime: Boolean(invitation.oneTime),
         savedAtUtc: new Date().toISOString(),
     });
@@ -759,10 +758,7 @@ function renderSavedInvitations() {
                     ? 'Saved in cloud'
                     : 'Saved in cloud · sign in again on this device to connect';
         } else {
-            const expires = local.expiresAtUtc ? new Date(local.expiresAtUtc) : null;
-            detail.textContent = expires && !Number.isNaN(expires.getTime())
-                ? `Saved locally · invitation ends ${expires.toLocaleString()}`
-                : `Saved locally · ${local.oneTime ? 'one-time access' : 'reusable access'}`;
+            detail.textContent = `Saved locally · ${local.oneTime ? 'one-time access' : 'reusable access'}`;
         }
         main.append(name, detail);
         main.disabled = !local && !accountMasterKey;
@@ -1110,7 +1106,11 @@ window.addEventListener('load', () => {
                     ? new Date(invitation.expiresAtUtc).toLocaleString()
                     : 'the owner cancels it';
                 document.getElementById('invitationInfo').textContent =
-                    `Invitation for ${hostName}. Accept by ${expiry}. Select Connect to continue.`;
+                    `Invitation for ${hostName}. ${invitation.expiresAtUtc
+                        ? `First use by ${expiry}.`
+                        : invitation.oneTime
+                            ? 'One-time invitation; reconnect availability is controlled by the host.'
+                            : 'Valid until the owner revokes it.'} Select Connect to continue.`;
             } catch (error) {
                 document.getElementById('invitationInfo').textContent = error.message;
             }
