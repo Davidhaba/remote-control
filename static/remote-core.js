@@ -43,10 +43,12 @@
         return clamp(deltaY / Math.max(1, pixelsPerClick), -20, 20);
     }
 
-    function touchpadPointerScale(remoteDiagonal, touchDiagonal, zoom, sensitivity = 2) {
+    function touchpadPointerScale(remoteDiagonal, touchDiagonal, zoom, sensitivity = 1.6) {
+        const safeZoom = Math.max(1, zoom);
+        const zoomExponent = 0.5 + 0.15 * (1 - 1 / safeZoom);
         return (remoteDiagonal / Math.max(1, touchDiagonal))
             * sensitivity
-            / Math.sqrt(Math.max(1, zoom));
+            / Math.pow(safeZoom, zoomExponent);
     }
 
     function summarizeStats(report, previous) {
