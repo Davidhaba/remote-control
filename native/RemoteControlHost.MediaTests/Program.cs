@@ -62,7 +62,10 @@ foreach (var encoder in new[] { "h264_nvenc", "h264_qsv", "h264_amf", "libx264" 
     Check(text.Contains("scale_d3d11") && text.Contains("format=nv12"), encoder + " uses GPU color conversion/scale");
     Check(text.Contains("-bf 0") && text.Contains("-g 60"), encoder + " disables B frames and uses one-second GOP");
     Check(text.Contains("127.0.0.1:45678") && text.Contains("skip_rtcp"), encoder + " sends RTP only to loopback");
+    Check(text.Contains("draw_mouse=0"), encoder + " excludes the delayed cursor from video frames");
 }
+var gdiArguments = string.Join(" ", VideoPipeline.BuildArguments(new(), new("gdigrab", "libx264"), 45678));
+Check(gdiArguments.Contains("-draw_mouse 0"), "GDI capture excludes the cursor from video frames");
 Check(VideoPipeline.GetCandidates(new() { OutputIndex = 1 }).All(c => c.Capture != "gdigrab"), "display fallback never selects wrong display");
 
 using (var encoder = OpusCodecFactory.CreateEncoder(48000, 2))

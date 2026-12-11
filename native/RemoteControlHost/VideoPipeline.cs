@@ -178,7 +178,7 @@ public sealed class VideoPipeline : IAsyncDisposable
         string filter;
         if (candidate.Capture.StartsWith("ddagrab", StringComparison.Ordinal))
         {
-            a.AddRange(["-f", "lavfi", "-i", $"ddagrab=output_idx={options.OutputIndex}:framerate={options.Fps}:draw_mouse=1:dup_frames=1"]);
+            a.AddRange(["-f", "lavfi", "-i", $"ddagrab=output_idx={options.OutputIndex}:framerate={options.Fps}:draw_mouse=0:dup_frames=1"]);
             filter = candidate.Capture == "ddagrab-cpu-scale" ? $"hwdownload,format=bgra,{cpuScale},format={(candidate.Encoder == "libx264" ? "yuv420p" : "nv12")}" : gpuScale;
             if (candidate.Capture == "ddagrab") filter += candidate.Encoder switch
             {
@@ -193,7 +193,7 @@ public sealed class VideoPipeline : IAsyncDisposable
             else if (candidate.Capture == "gdigrab")
             {
                 var display = DisplayGeometry.Read(options.OutputIndex);
-                a.AddRange(["-f", "gdigrab", "-framerate", options.Fps.ToString(), "-draw_mouse", "1",
+                a.AddRange(["-f", "gdigrab", "-framerate", options.Fps.ToString(), "-draw_mouse", "0",
                     "-offset_x", display.X.ToString(), "-offset_y", display.Y.ToString(), "-video_size", $"{display.Width}x{display.Height}", "-i", "desktop"]);
             }
             else throw new ArgumentException("Unknown capture source.");

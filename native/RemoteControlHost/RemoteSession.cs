@@ -27,7 +27,9 @@ public sealed class RemoteSession : IAsyncDisposable
     private readonly Action<string> log;
     private readonly Func<RemoteSession, string, Task> end;
     private readonly Task worker;
+    private readonly Task cursorWorker;
     private readonly RtpRecoveryBuffer recovery = new();
+    private readonly CursorCapture cursor = new();
     private readonly HashSet<SecureContext> observedContexts = [];
     private readonly int testDropEvery;
     private long packetsSent, recoveredPackets, lastKeyframeRequest;
@@ -81,6 +83,7 @@ public sealed class RemoteSession : IAsyncDisposable
         };
         peer.ondatachannel += OnDataChannel;
         worker = Task.Run(MediaWorkerAsync);
+        cursorWorker = Task.Run(CursorWorkerAsync);
         _ = CheckConnectionDeadlineAsync();
     }
 
@@ -143,7 +146,11 @@ public sealed class RemoteSession : IAsyncDisposable
         {
             if (control is not null) { channel.close(); return; }
             control = channel;
-            channel.onopen += SendScreenInfo;
+            channel.onopen += () => {
+                cursor.Reset();
+                SendScreenInfo();
+                SendCursorInfo(force: true);
+            };
             channel.onclose += () => { input.ReleaseAll(); _ = EndAsync("control_closed"); };
             if (channel.readyState == RTCDataChannelState.open) SendScreenInfo();
         }
@@ -308,6 +315,30 @@ public sealed class RemoteSession : IAsyncDisposable
             capture = video?.ActiveCapture ?? "starting", fps = current.Fps, bitrateKbps = current.BitrateKbps,
             testSource = current.TestSource });
     }
+    private async Task CursorWorkerAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(200));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stop.Token))
+                SendCursorInfo();
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+    }
+    private void SendCursorInfo(bool force = false)
+    {
+        if (!connected || control?.readyState != RTCDataChannelState.open || !cursor.TryReadChanged(out var snapshot, force))
+            return;
+        Send(new {
+            type = "cursor",
+            available = snapshot.Available,
+            width = snapshot.Width,
+            height = snapshot.Height,
+            hotspotX = snapshot.HotspotX,
+            hotspotY = snapshot.HotspotY,
+            image = snapshot.Image,
+        });
+    }
     private void SendVideoPacket(byte[] payload, uint timestamp, int marker)
     {
         var sequence = peer.VideoLocalTrack.GetNextSeqNum();
@@ -370,7 +401,7 @@ public sealed class RemoteSession : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         stop.Cancel(); changes.Writer.TryComplete(); input.ReleaseAll();
-        await worker;
+        await Task.WhenAll(worker, cursorWorker);
         peer.Close("Session ended"); peer.Dispose(); input.Dispose();
         if (sessionKey is not null) CryptographicOperations.ZeroMemory(sessionKey);
     }
