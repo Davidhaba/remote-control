@@ -29,9 +29,11 @@ public sealed class RemoteSession : IAsyncDisposable
     private readonly Task worker;
     private readonly Task cursorWorker;
     private readonly RtpRecoveryBuffer recovery = new();
-    private readonly CursorCapture cursor = new();
+    private readonly ICursorSource cursor;
+    private readonly FullControlClient? fullControl;
     private readonly HashSet<SecureContext> observedContexts = [];
     private readonly int testDropEvery;
+    private bool secureScreenNoticeSent;
     private long packetsSent, recoveredPackets, lastKeyframeRequest;
     private bool forceKeyframe;
     private RTCDataChannel? control;
@@ -55,7 +57,12 @@ public sealed class RemoteSession : IAsyncDisposable
         this.sessionKey = sessionKey?.ToArray();
         this.log = log; this.end = end; ceilingBitrate = options.BitrateKbps;
         testDropEvery = options.TestDropEvery;
-        input = new InputController(options.TestSource, options.OutputIndex);
+        // Synthetic test sessions never touch the real desktop, so they never use the SYSTEM agent either.
+        fullControl = options.TestSource ? null : FullControlClient.Current;
+        input = new InputController(options.TestSource, options.OutputIndex, fullControl);
+        input.Notice += message => Send(new { type = "error", message });
+        cursor = new AdaptiveCursorSource(new CursorCapture(), fullControl);
+        if (fullControl is not null) fullControl.Disconnected += OnAgentDisconnected;
         peer = new RTCPeerConnection(new RTCConfiguration { iceServers = iceServers,
             X_ICEIncludeAllInterfaceAddresses = true, X_UseRtpFeedbackProfile = true });
         peer.addTrack(new MediaStreamTrack(new VideoFormat(VideoCodecsEnum.H264, 96, 90000,
@@ -203,6 +210,7 @@ public sealed class RemoteSession : IAsyncDisposable
                 sending = cmd.Bool("enabled", true);
                 if (!sending) input.ReleaseAll();
                 changes.Writer.TryWrite(true); break;
+            case "send_sas": input.SendSecureAttention(); break;
             case "receiver_report": Adapt(cmd); break;
             default: input.Handle(cmd, false); break;
         }
@@ -252,16 +260,30 @@ public sealed class RemoteSession : IAsyncDisposable
                 {
                     if (video is not null) { await video.DisposeAsync(); video = null; }
                     uint? sourceStart = null; uint outputStart = 0; long firstPacketAt = long.MaxValue;
-                    video = new VideoPipeline(desired, (payload, timestamp, marker) => {
+                    void OnVideoPacket(byte[] payload, uint timestamp, int marker)
+                    {
                         if (!connected || !sending || stop.IsCancellationRequested) return;
                         if (sourceStart is null) {
                             sourceStart = timestamp; firstPacketAt = clock.ElapsedMilliseconds;
                             outputStart = unchecked((uint)(clock.Elapsed.TotalSeconds * 90000));
                         }
                         SendVideoPacket(payload, unchecked(timestamp - sourceStart.Value + outputStart), marker);
-                    }, log);
-                    video.Failed += ex => { Send(new { type = "error", message = "Screen capture stopped: " + ex.Message }); _ = EndAsync("capture_failed"); };
-                    await video.StartAsync(stop.Token);
+                    }
+                    void OnVideoFailed(Exception ex) { Send(new { type = "error", message = "Screen capture stopped: " + ex.Message }); _ = EndAsync("capture_failed"); }
+                    // The SYSTEM agent follows the input desktop, so UAC and Ctrl+Alt+Del stay visible.
+                    var agentCapture = !desired.TestSource && fullControl is { IsActive: true } link ? link.CaptureFactory : null;
+                    video = new VideoPipeline(desired, OnVideoPacket, log, agentCapture);
+                    video.Failed += OnVideoFailed;
+                    try { await video.StartAsync(stop.Token); }
+                    catch (Exception ex) when (agentCapture is not null && !stop.IsCancellationRequested)
+                    {
+                        log($"Media error: capture through the desktop agent failed ({ex.Message}); using local capture.");
+                        await video.DisposeAsync();
+                        sourceStart = null;
+                        video = new VideoPipeline(desired, OnVideoPacket, log, null);
+                        video.Failed += OnVideoFailed;
+                        await video.StartAsync(stop.Token);
+                    }
                     // Preserve settings received during startup and the user's encoder fallback policy.
                     lock (gate) {
                         if (options.Encoder == desired.Encoder) options = options with { PreferredCapture = video.ActiveCapture };
@@ -321,10 +343,35 @@ public sealed class RemoteSession : IAsyncDisposable
         try
         {
             while (await timer.WaitForNextTickAsync(stop.Token))
+            {
                 SendCursorInfo();
+                CheckSecureScreen();
+            }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     }
+
+    /// <summary>
+    /// Without the SYSTEM agent the host cannot capture or control Winlogon (UAC, Ctrl+Alt+Del, lock screen).
+    /// Tell the remote user why the picture froze instead of leaving them guessing.
+    /// </summary>
+    private void CheckSecureScreen()
+    {
+        if (!connected || options.TestSource || fullControl is { IsActive: true })
+        {
+            secureScreenNoticeSent = false;
+            return;
+        }
+        var secure = InteractiveDesktop.IsSecureDesktopActive();
+        if (secure && !secureScreenNoticeSent)
+        {
+            secureScreenNoticeSent = true;
+            Send(new { type = "error", message = "Windows is showing a secure screen (UAC, Ctrl+Alt+Del or the lock screen). Enable full control in the host window to see and control it." });
+        }
+        else if (!secure) secureScreenNoticeSent = false;
+    }
+
+    private void OnAgentDisconnected() => input.ReleaseAll();
     private void SendCursorInfo(bool force = false)
     {
         if (!connected || control?.readyState != RTCDataChannelState.open || !cursor.TryReadChanged(out var snapshot, force))
@@ -400,6 +447,7 @@ public sealed class RemoteSession : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        if (fullControl is not null) fullControl.Disconnected -= OnAgentDisconnected;
         stop.Cancel(); changes.Writer.TryComplete(); input.ReleaseAll();
         await Task.WhenAll(worker, cursorWorker);
         peer.Close("Session ended"); peer.Dispose(); input.Dispose();

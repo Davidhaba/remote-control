@@ -1,4 +1,7 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Text.Json;
 using Concentus;
 using RemoteControlHost;
 
@@ -126,6 +129,149 @@ Check(requests.SequenceEqual(new ushort[] { 20 }), "valid final RTCP padding acc
 for (var i = 0; i < 2000; i++) { var data = new byte[i % 256]; Random.Shared.NextBytes(data); ReadFeedback(data); }
 Console.WriteLine("PASS: compound RTCP, multiple NACK FCIs, media SSRC, padding, wrap and malformed datagram fuzz.");
 
+// ---- Full control: wire format, validation, timestamp splicing and mid-session capture recovery ----
+NativeInput.INPUT MouseInput(int dx, int dy, uint data, uint flags) => new()
+{ type = NativeInput.MouseType, data = new() { mouse = new() { dx = dx, dy = dy, mouseData = data, flags = flags } } };
+NativeInput.INPUT KeyInput(ushort vk, ushort scan, uint flags) => new()
+{ type = NativeInput.KeyboardType, data = new() { keyboard = new() { vk = vk, scan = scan, flags = flags } } };
+
+var inputBatch = new[] { MouseInput(-5, 65535, unchecked((uint)-120), 0xC801), KeyInput(0, 0x1d, 0x0008), KeyInput(0x13, 0, 0x0003) };
+var inputWire = AgentProtocol.EncodeInput(inputBatch);
+Check(AgentProtocol.TryDecodeInput(inputWire, out var decodedInput) && decodedInput.Length == 3
+    && decodedInput[0].data.mouse.dx == -5 && decodedInput[0].data.mouse.dy == 65535
+    && decodedInput[0].data.mouse.mouseData == unchecked((uint)-120) && decodedInput[0].data.mouse.flags == 0xC801
+    && decodedInput[1].data.keyboard.scan == 0x1d && decodedInput[1].data.keyboard.flags == 8
+    && decodedInput[2].data.keyboard.vk == 0x13 && decodedInput[2].data.keyboard.flags == 3, "input wire format round trip");
+Check(!AgentProtocol.TryDecodeInput(AgentProtocol.EncodeInput([MouseInput(0, 0, 0, 0x0400)]), out _), "unknown mouse flag rejected");
+Check(!AgentProtocol.TryDecodeInput(AgentProtocol.EncodeInput([KeyInput(0, 1, 0x0010)]), out _), "unknown keyboard flag rejected");
+Check(!AgentProtocol.TryDecodeInput(inputWire.AsSpan(0, inputWire.Length - 1), out _), "truncated input batch rejected");
+Check(!AgentProtocol.TryDecodeInput([.. inputWire, 0], out _), "trailing bytes rejected");
+Check(!AgentProtocol.TryDecodeInput([0, 0], out _) && !AgentProtocol.TryDecodeInput([1], out _), "empty or tiny input batch rejected");
+Check(!AgentProtocol.TryDecodeInput([1, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0], out _), "unknown input record type rejected");
+var oversizedBatch = new byte[2]; BinaryPrimitives.WriteUInt16LittleEndian(oversizedBatch, AgentProtocol.MaxInputEvents + 1);
+Check(!AgentProtocol.TryDecodeInput(oversizedBatch, out _), "input batch above the event limit rejected");
+for (var i = 0; i < 5000; i++)
+{
+    var bytes = new byte[random.Next(0, 80)];
+    random.NextBytes(bytes);
+    if (AgentProtocol.TryDecodeInput(bytes, out var fuzzed))
+        Check(fuzzed.All(e => e.type is NativeInput.MouseType or NativeInput.KeyboardType), "fuzzed input only yields mouse or keyboard records");
+}
+
+async Task<Exception?> Capture(Func<Task> action) { try { await action(); return null; } catch (Exception ex) { return ex; } }
+var framed = new MemoryStream();
+var framesOut = new FrameChannel(framed);
+await framesOut.SendJsonAsync(new { type = "ping" });
+await framesOut.SendAsync(AgentProtocol.InputFrame, new byte[] { 1, 2, 3 });
+framed.Position = 0;
+var framesIn = new FrameChannel(framed);
+var firstFrame = await framesIn.ReceiveAsync();
+var secondFrame = await framesIn.ReceiveAsync();
+Check(firstFrame is { Kind: AgentProtocol.JsonFrame } && System.Text.Encoding.UTF8.GetString(firstFrame.Value.Payload) == "{\"type\":\"ping\"}"
+    && secondFrame is { Kind: AgentProtocol.InputFrame } && secondFrame.Value.Payload.SequenceEqual(new byte[] { 1, 2, 3 }), "frames keep their kind and payload");
+Check(await framesIn.ReceiveAsync() is null, "clean end of stream between frames returns null");
+var truncatedFrame = new MemoryStream(new byte[] { 10, 0, 0, 0, 1, 7 });
+Check(await Capture(() => new FrameChannel(truncatedFrame).ReceiveAsync()) is EndOfStreamException, "a frame cut in the middle is an error");
+var hugeFrame = new MemoryStream(new byte[] { 0xff, 0xff, 0xff, 0x7f, 1 });
+Check(await Capture(() => new FrameChannel(hugeFrame).ReceiveAsync()) is InvalidDataException, "an oversized frame length is rejected before allocation");
+var zeroFrame = new MemoryStream(new byte[] { 0, 0, 0, 0, 1 });
+Check(await Capture(() => new FrameChannel(zeroFrame).ReceiveAsync()) is InvalidDataException, "a zero-length frame is rejected");
+
+JsonElement CaptureMessage(Func<string, string> edit)
+{
+    var text = JsonSerializer.Serialize(CaptureRequest.ToMessage(7, new MediaOptions { Fps = 30, BitrateKbps = 4000, MaxWidth = 1280, MaxHeight = 720 },
+        new("ddagrab", "h264_nvenc"), 45678));
+    return JsonDocument.Parse(edit(text)).RootElement;
+}
+Check(CaptureRequest.TryParse(CaptureMessage(text => text), out var captureRequest, out _)
+    && captureRequest.Id == 7 && captureRequest.RtpPort == 45678 && captureRequest.Fps == 30 && captureRequest.BitrateKbps == 4000
+    && captureRequest.Candidate == new VideoPipeline.CaptureCandidate("ddagrab", "h264_nvenc"), "valid capture request parses");
+var agentArguments = string.Join(' ', VideoPipeline.BuildArguments(captureRequest!.ToOptions(@"C:\Program Files\RemoteControlHost\ffmpeg.exe"), captureRequest.Candidate, captureRequest.RtpPort));
+Check(agentArguments.Contains("rtp://127.0.0.1:45678?") && !agentArguments.Contains("Program Files"), "agent command line targets loopback only and never embeds a caller path");
+foreach (var (description, edit) in new (string, Func<string, string>)[] {
+    ("privileged port", text => text.Replace("45678", "80")),
+    ("synthetic test source", text => text.Replace("\"ddagrab\"", "\"test\"")),
+    ("custom encoder", text => text.Replace("h264_nvenc", "evil.exe")),
+    ("unsupported frame rate", text => text.Replace("\"fps\":30", "\"fps\":24")),
+    ("odd width", text => text.Replace("1280", "1281")),
+    ("huge display index", text => text.Replace("\"outputIndex\":0", "\"outputIndex\":99")),
+    ("zero id", text => text.Replace("\"id\":7", "\"id\":0")),
+    ("missing field", text => text.Replace("\"bitrateKbps\":4000,", "")),
+})
+    Check(!CaptureRequest.TryParse(CaptureMessage(edit), out _, out var rejection) && rejection.Length > 0, "capture request rejected: " + description);
+
+Check(Elevation.QuoteArgument("plain") == "plain" && Elevation.QuoteArgument("two words") == "\"two words\""
+    && Elevation.QuoteArgument("") == "\"\"" && Elevation.QuoteArgument("say \"hi\"") == "\"say \\\"hi\\\"\""
+    && Elevation.QuoteArgument(@"C:\Program Files\x\") == "\"C:\\Program Files\\x\\\\\"", "command line quoting follows CommandLineToArgvW rules");
+Check(AgentProtocol.IsValidAgentPipeName("RemoteControlHost.Agent.2.0123abcd")
+    && !AgentProtocol.IsValidAgentPipeName("Other.Pipe") && !AgentProtocol.IsValidAgentPipeName(@"RemoteControlHost.Agent.1\..\x")
+    && !AgentProtocol.IsValidAgentPipeName(null) && !AgentProtocol.IsValidAgentPipeName("RemoteControlHost.Agent." + new string('a', 200)),
+    "agent pipe names are restricted");
+Check(ServiceConfiguration.IsAccountSid("S-1-5-21-1-2-3-1001") && ServiceConfiguration.IsAccountSid("S-1-12-1-1-2-3-4")
+    && !ServiceConfiguration.IsAccountSid("S-1-1-0") && !ServiceConfiguration.IsAccountSid("S-1-5-32-545")
+    && !ServiceConfiguration.IsAccountSid("S-1-5-18") && !ServiceConfiguration.IsAccountSid("everyone") && !ServiceConfiguration.IsAccountSid(null),
+    "only real accounts can be authorized for full control");
+
+var splicer = new RtpTimestampSplicer();
+var clock0 = Stopwatch.GetTimestamp();
+Check(splicer.Map(1000, clock0) == 1000 && splicer.Map(4000, clock0 + Stopwatch.Frequency / 30) == 4000, "the first RTP timeline passes through unchanged");
+splicer.MarkDiscontinuity();
+var afterRestart = splicer.Map(3_000_000_000, clock0 + Stopwatch.Frequency / 30 + Stopwatch.Frequency);
+Check(afterRestart == 4000 + 90000, "a restart one second later advances the RTP clock by one second");
+Check(splicer.Map(3_000_000_000, clock0 + 2 * Stopwatch.Frequency) == afterRestart
+    && splicer.Map(3_000_003_000, clock0 + 2 * Stopwatch.Frequency) == afterRestart + 3000, "the new timeline keeps its own spacing");
+splicer.MarkDiscontinuity();
+var immediate = splicer.Map(12, clock0 + 2 * Stopwatch.Frequency);
+Check(unchecked(immediate - (afterRestart + 3000)) == 3000, "an instant restart still moves forward by at least one frame");
+var wrapping = new RtpTimestampSplicer();
+wrapping.Map(uint.MaxValue - 10, clock0);
+wrapping.MarkDiscontinuity();
+Check(unchecked(wrapping.Map(5, clock0 + Stopwatch.Frequency / 2) - (uint.MaxValue - 10)) == 45000, "RTP timestamp wrap is handled across a restart");
+Console.WriteLine("PASS: input wire format, framing, capture request validation, quoting, account rules and RTP splicing.");
+
+// A capture process that dies mid-session (a UAC prompt, a driver reset) must not end the remote session.
+{
+    var timeline = new List<uint>();
+    var failures = new List<Exception>();
+    var factory = new FakeCaptureFactory(index => new FakeCaptureProcess(index == 0 ? 6 : -1, index == 0 ? 1_000_000u : 3_900_000_000u));
+    var pipeline = new VideoPipeline(new() { Encoder = "software", Fps = 30 }, (payload, ts, mark) => { lock (timeline) if (mark != 0) timeline.Add(ts); }, null, factory);
+    pipeline.Failed += failures.Add;
+    await pipeline.StartAsync();
+    var deadline = Stopwatch.StartNew();
+    while (deadline.Elapsed < TimeSpan.FromSeconds(10) && (factory.Starts < 2 || Volatile.Read(ref factory.FramesSent) < 20)) await Task.Delay(50);
+    await pipeline.DisposeAsync();
+    uint[] ordered; lock (timeline) ordered = [.. timeline];
+    Check(factory.Starts == 2 && failures.Count == 0, "capture restarts after an unexpected exit without failing the session");
+    Check(ordered.Length >= 12 && ordered.Zip(ordered.Skip(1), (a, b) => unchecked(b - a)).All(delta => delta is > 0 and < 450000),
+        "RTP timestamps stay continuous across the capture restart");
+}
+{
+    var failures = new List<Exception>();
+    var factory = new FakeCaptureFactory(_ => new FakeCaptureProcess(4, 5000u));
+    var pipeline = new VideoPipeline(new() { Encoder = "software", TestSource = true }, (_, _, _) => { }, null, factory);
+    pipeline.Failed += failures.Add;
+    await pipeline.StartAsync();
+    await pipeline.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+    Check(failures.Count == 1 && factory.Starts == 1, "the synthetic test source still fails fast instead of recovering");
+    await pipeline.DisposeAsync();
+}
+{
+    var timeline = new List<uint>();
+    var process = new FakeCaptureProcess(-1, 700_000u);
+    var factory = new FakeCaptureFactory(_ => process);
+    var pipeline = new VideoPipeline(new() { Encoder = "software", Fps = 30 }, (payload, ts, mark) => { lock (timeline) if (mark != 0) timeline.Add(ts); }, null, factory);
+    await pipeline.StartAsync();
+    while (Volatile.Read(ref factory.FramesSent) < 8) await Task.Delay(20);
+    process.RestartOnAnotherDesktop(2_500_000_000u); // The agent moved FFmpeg to the secure desktop.
+    var target = Volatile.Read(ref factory.FramesSent) + 12;
+    while (Volatile.Read(ref factory.FramesSent) < target) await Task.Delay(20);
+    await pipeline.DisposeAsync();
+    uint[] ordered; lock (timeline) ordered = [.. timeline];
+    Check(factory.Starts == 1 && ordered.Zip(ordered.Skip(1), (a, b) => unchecked(b - a)).All(delta => delta is > 0 and < 450000),
+        "an agent-side desktop restart keeps one capture handle and continuous timestamps");
+}
+Console.WriteLine("PASS: mid-session capture recovery, test-source fail-fast and agent desktop restart timestamps.");
+
 if (args.Contains("--video-smoke"))
 {
     var frames = 0;
@@ -183,4 +329,87 @@ if (args.Contains("--audio-smoke"))
     await audio.DisposeAsync();
     Check(packets >= 40, "Windows loopback emits decodable Opus");
     Console.WriteLine($"PASS: Windows loopback emitted {packets} decodable Opus packets; {audio.DroppedFrames} stale frames dropped.");
+}
+
+/// <summary>Starts fake capture processes that send RTP to the pipeline's loopback socket.</summary>
+sealed class FakeCaptureFactory(Func<int, FakeCaptureProcess> create) : ICaptureProcessFactory
+{
+    public int Starts;
+    public long FramesSent;
+
+    public bool FollowsDesktopSwitches => true;
+
+    public Task<ICaptureProcess> StartAsync(MediaOptions options, VideoPipeline.CaptureCandidate candidate, int rtpPort, CancellationToken cancellationToken)
+    {
+        var process = create(Interlocked.Increment(ref Starts) - 1);
+        process.Begin(rtpPort, () => Interlocked.Increment(ref FramesSent));
+        return Task.FromResult<ICaptureProcess>(process);
+    }
+}
+
+/// <summary>One H.264 "frame" (a single marked RTP packet) every 20 ms, optionally dying after a few frames.</summary>
+sealed class FakeCaptureProcess(int framesBeforeExit, uint baseTimestamp) : ICaptureProcess
+{
+    private readonly TaskCompletionSource exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource stop = new();
+    private uint timestamp = baseTimestamp;
+    private volatile bool paused;
+
+    public Task Exited => exited.Task;
+    public string ErrorDetail => "fake capture process exited";
+    public event Action? Restarted;
+
+    public void Kill()
+    {
+        stop.Cancel();
+        exited.TrySetResult();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Kill();
+        return ValueTask.CompletedTask;
+    }
+
+    public void RestartOnAnotherDesktop(uint newBase)
+    {
+        paused = true;
+        Thread.Sleep(80); // The old process is gone before the new one produces anything.
+        Restarted?.Invoke();
+        Volatile.Write(ref timestamp, newBase);
+        paused = false;
+    }
+
+    public void Begin(int port, Action onFrame) => _ = Task.Run(async () =>
+    {
+        using var udp = new UdpClient();
+        udp.Connect(System.Net.IPAddress.Loopback, port);
+        ushort sequence = 0;
+        var sent = 0;
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                if (!paused)
+                {
+                    var packet = new byte[16];
+                    packet[0] = 0x80;
+                    packet[1] = 0xE0; // Version 2, marker bit, payload type 96.
+                    BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(2), sequence++);
+                    BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(4), Volatile.Read(ref timestamp));
+                    packet[12] = 0x65;
+                    await udp.SendAsync(packet, packet.Length);
+                    onFrame();
+                    Volatile.Write(ref timestamp, unchecked(Volatile.Read(ref timestamp) + 3000));
+                    if (framesBeforeExit >= 0 && ++sent >= framesBeforeExit)
+                    {
+                        exited.TrySetResult();
+                        return;
+                    }
+                }
+                await Task.Delay(20, stop.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+    });
 }

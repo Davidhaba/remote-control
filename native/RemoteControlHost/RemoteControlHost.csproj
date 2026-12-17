@@ -8,7 +8,7 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>RemoteControlHost</AssemblyName>
-    <Version>2.0.1</Version>
+    <Version>2.6.0</Version>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <ServerGarbageCollection>false</ServerGarbageCollection>
   </PropertyGroup>
@@ -20,3 +20,4 @@
     <PackageReference Include="Concentus" Version="2.2.2" />
   </ItemGroup>
 </Project>
+ 

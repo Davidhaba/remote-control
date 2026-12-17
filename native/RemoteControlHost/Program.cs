@@ -9,8 +9,16 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        // The service, its desktop agent and the installer never touch the UI stack.
+        if (args.Contains("--service")) return WindowsServiceHost.Run(args);
+        if (args.Contains("--desktop-agent")) return await DesktopAgent.RunAsync(args);
+        if (args.Contains("--install-service")) return ServiceInstaller.RunInstallCommand(args);
+        if (args.Contains("--uninstall-service")) return ServiceInstaller.RunUninstallCommand(args);
+        if (args.Contains("--service-status")) return PrintServiceStatus();
+
         using var stop = new CancellationTokenSource();
         HostTray? tray = null;
+        FullControlClient? fullControl = null;
         var showStartupError = !args.Contains("--no-tray")
             && !args.Contains("--test-create-invitation");
         try
@@ -48,6 +56,17 @@ internal static class Program
                         anyAvailable ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
                 return anyAvailable ? 0 : 2;
             }
+            if (options.DiagnoseFullControl)
+            {
+                var (passed, fullControlReport) = await FullControlDiagnostics.RunAsync(options.Media, stop.Token);
+                HostLog.Info(fullControlReport);
+                if (options.NoTray)
+                    Console.WriteLine(fullControlReport);
+                else
+                    MessageBox.Show(fullControlReport, "Full control diagnostics", MessageBoxButtons.OK,
+                        passed ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                return passed ? 0 : 2;
+            }
             if (options.TestCreateInvitation)
             {
                 await using var testHelper = OpaqueServerProcess.Start();
@@ -80,9 +99,11 @@ internal static class Program
             HostLog.Info($"Logs: {HostLog.FilePath}");
             HostLog.Debug($"PID: {Environment.ProcessId}; OS: {Environment.OSVersion}; runtime: {Environment.Version}; encoder: {options.Media.Encoder}; FPS: {options.Media.Fps}; bitrate: {options.Media.BitrateKbps}; audio: {options.Audio}");
             if (options.Media.TestSource) HostLog.Info("TEST MODE: synthetic video; Windows input injection is disabled.");
+            if (!options.NoService && !options.Media.TestSource)
+                fullControl = FullControlClient.Start(HostLog.Info);
             if (!options.NoTray)
             {
-                tray = new HostTray(stop.Cancel, opaque, options, identity);
+                tray = new HostTray(stop.Cancel, opaque, options, identity, fullControl);
                 tray.SetConnectionStatus("Connecting to relay…", connected: false);
             }
             var delay = 1;
@@ -143,7 +164,21 @@ internal static class Program
             }
             return 1;
         }
-        finally { tray?.Dispose(); await HostLog.StopAsync(); }
+        finally
+        {
+            tray?.Dispose();
+            if (fullControl is not null) await fullControl.DisposeAsync();
+            await HostLog.StopAsync();
+        }
+    }
+
+    /// <summary>Prints whether full control is installed and running, for diagnostics and scripts.</summary>
+    private static int PrintServiceStatus()
+    {
+        var state = ServiceInstaller.QueryState();
+        Console.WriteLine($"{{\"state\":\"{state}\",\"installDirectory\":{System.Text.Json.JsonSerializer.Serialize(ServiceInstaller.InstallDirectory)},"
+            + $"\"elevated\":{Elevation.IsElevated().ToString().ToLowerInvariant()},\"protocol\":{AgentProtocol.Version}}}");
+        return state == ServiceInstallState.Running ? 0 : 3;
     }
 
     internal static void Log(string message)
@@ -168,6 +203,7 @@ internal sealed record HostOptions
     public MediaOptions Media { get; init; } = new();
     public bool Audio { get; init; } = true;
     public bool Diagnose { get; init; }
+    public bool DiagnoseFullControl { get; init; }
     public bool OpaqueInfo { get; init; }
     public bool TestCreateInvitation { get; init; }
     public bool TestNoOwnerApproval { get; init; }
@@ -175,6 +211,7 @@ internal sealed record HostOptions
     public bool Debug { get; init; }
     public bool NoTray { get; init; }
     public bool NoWindow { get; init; }
+    public bool NoService { get; init; }
     public const string Usage = """
         RemoteControlHost_win64.exe [options] (64-bit Windows)
         RemoteControlHost_win32.exe [options] (32-bit Windows, x86 folder)
@@ -184,6 +221,10 @@ internal sealed record HostOptions
           --debug             Detailed diagnostic file logging
           --no-window         Hide the host window at startup; keep the tray icon
           --no-tray           Do not show the host window or tray icon
+          --no-service        Do not use the full-control service, even when it is installed
+          --install-service   Install full control (a Windows service) after administrator approval
+          --uninstall-service Remove full control
+          --service-status    Print whether full control is installed and running
           --encoder NAME      auto, nvenc, qsv, amf, mf, software (default auto)
           --ffmpeg PATH       ffmpeg.exe (default alongside host, then PATH)
           --fps 15|30|60      Initial capture frame rate (default 60)
@@ -191,6 +232,7 @@ internal sealed record HostOptions
           --no-audio          Disable Windows system audio
           --audio             Enable audio, including with --test-source
           --diagnose          Test actual capture/encoders locally and show results
+          --diagnose-full-control Test the full-control service, its desktop agent and capture through it
           --opaque-info       Create or verify the local OPAQUE host identity and show its fingerprint
           --test-create-invitation Create a test-only invitation code on stdout, then exit
           --test-no-owner-approval Allow a test invitation without host approval (test-only)
@@ -198,7 +240,8 @@ internal sealed record HostOptions
           --allow-insecure    Allow an HTTP relay outside loopback
           --help              Show this help
         Start the updated relay first. HTTPS is required outside localhost unless
-        explicitly overridden. Input cannot bypass Windows UAC or secure desktops.
+        explicitly overridden. Without full control, input and screen capture cannot reach
+        UAC prompts, Ctrl+Alt+Del, the lock screen or windows running as administrator.
         """;
 
     public static string GeneratePassword()
@@ -224,6 +267,7 @@ internal sealed record HostOptions
                 "--test-no-owner-approval" => o with { TestNoOwnerApproval = true },
                 "--no-window" => o with { NoWindow = true },
                 "--no-tray" => o with { NoTray = true },
+                "--no-service" => o with { NoService = true },
                 "--id" => o with { Id = Value() },
                 "--password" => o with { Password = Value() },
                 "--encoder" => o with { Media = o.Media with { Encoder = Value() } },
@@ -231,6 +275,7 @@ internal sealed record HostOptions
                 "--fps" => o with { Media = o.Media with { Fps = int.Parse(Value()) } },
                 "--bitrate" => o with { Media = o.Media with { BitrateKbps = int.Parse(Value()) } },
                 "--no-audio" => o with { Audio = false }, "--diagnose" => o with { Diagnose = true },
+                "--diagnose-full-control" => o with { DiagnoseFullControl = true },
                 "--audio" => o with { Audio = true },
                 "--test-source" => o with { Media = o.Media with { TestSource = true }, Audio = false },
                 "--test-drop-every" => o with { Media = o.Media with { TestDropEvery = int.Parse(Value()) } },

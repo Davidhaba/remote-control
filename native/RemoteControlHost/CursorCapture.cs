@@ -4,9 +4,7 @@ using System.Runtime.InteropServices;
 
 namespace RemoteControlHost;
 
-internal sealed record CursorSnapshot(bool Available, int Width, int Height, int HotspotX, int HotspotY, string Image);
-
-internal sealed class CursorCapture
+internal sealed class CursorCapture : ICursorSource
 {
     private const uint CursorShowing = 0x00000001;
     private const int MaxPngBytes = 48 * 1024;

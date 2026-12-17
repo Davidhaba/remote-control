@@ -405,7 +405,7 @@ internal sealed class HostInvitationForm : Form
     private static ListViewItem CreateInvitationRow(HostInvitation invitation)
     {
         var item = new ListViewItem(invitation.CreatedAtUtc.ToLocalTime().ToString("g")) { Tag = invitation };
-        item.SubItems.Add(invitation.ExpiresAtUtc.ToLocalTime().ToString("g"));
+        item.SubItems.Add(ExpiryFor(invitation));
         item.SubItems.Add(invitation.OneTime ? "One-time" : "Reusable");
         item.SubItems.Add("");
         item.SubItems.Add("");
@@ -415,8 +415,20 @@ internal sealed class HostInvitationForm : Form
 
     private static void UpdateInvitationRow(ListViewItem item, HostInvitation invitation)
     {
+        item.SubItems[1].Text = ExpiryFor(invitation);
         item.SubItems[3].Text = invitation.RequireOwnerApproval ? "Required" : "Disabled";
         item.SubItems[4].Text = StatusFor(invitation);
+    }
+
+    private static string ExpiryFor(HostInvitation invitation)
+    {
+        if (invitation.AcceptedAtUtc is null)
+            return invitation.ExpiresAtUtc.ToLocalTime().ToString("g");
+        if (!invitation.OneTime)
+            return "No expiration";
+        return invitation.ReconnectUntilUtc is { } reconnectUntil && reconnectUntil > DateTimeOffset.UtcNow
+            ? reconnectUntil.ToLocalTime().ToString("g")
+            : "Used";
     }
 
     private static string StatusFor(HostInvitation invitation)
@@ -482,7 +494,9 @@ internal sealed class HostInvitationForm : Form
             invitationId = invitation.Id,
             code = invitation.Code,
             serverPublicKey = identity.ServerStaticPublicKey,
-            expiresAtUtc = invitation.ExpiresAtUtc,
+            expiresAtUtc = invitation.AcceptedAtUtc is null
+                ? invitation.ExpiresAtUtc
+                : invitation.OneTime ? invitation.ReconnectUntilUtc : null,
             oneTime = invitation.OneTime,
             requireOwnerApproval = invitation.RequireOwnerApproval,
         });

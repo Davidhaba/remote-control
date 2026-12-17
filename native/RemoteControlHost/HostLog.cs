@@ -10,21 +10,23 @@ internal static class HostLog
     { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
     private static Task? writer;
     internal static bool DebugEnabled { get; set; }
-    internal static string DirectoryPath { get; } = Path.Combine(
+    internal static string DirectoryPath { get; private set; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Temp", "RemoteControlHost", "logs");
     internal static string FilePath { get; private set; } = "";
 
-    internal static void Start(bool debug)
+    /// <summary>The service and agent log to a machine-wide directory; the host logs per user.</summary>
+    internal static void Start(bool debug, string? directory = null, string prefix = "host")
     {
         DebugEnabled = debug;
+        if (directory is not null) DirectoryPath = directory;
         Directory.CreateDirectory(DirectoryPath);
         // Include rotated parts in retention. Files from active instances are skipped.
-        foreach (var file in new DirectoryInfo(DirectoryPath).GetFiles("host-*.log*")
+        foreach (var file in new DirectoryInfo(DirectoryPath).GetFiles(prefix + "-*.log*")
                      .OrderByDescending(file => file.LastWriteTimeUtc).Skip(30))
         {
             try { file.Delete(); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
-        FilePath = Path.Combine(DirectoryPath, $"host-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Environment.ProcessId}.log");
+        FilePath = Path.Combine(DirectoryPath, $"{prefix}-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Environment.ProcessId}.log");
         // Open before launching the worker so a logging failure is visible at startup.
         var stream = new FileStream(FilePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read,
             16 * 1024, FileOptions.Asynchronous);

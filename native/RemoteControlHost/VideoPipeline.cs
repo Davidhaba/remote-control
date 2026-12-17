@@ -19,11 +19,17 @@ public sealed class VideoPipeline : IAsyncDisposable
     private readonly MediaOptions _options;
     private readonly Action<byte[], uint, int> _onRtp;
     private readonly Action<string> _log;
+    private readonly ICaptureProcessFactory _factory;
+    private readonly RtpTimestampSplicer _splicer = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CaptureAttempt? _attempt;
+    private CancellationToken _lifetime;
     private bool _disposed;
     private bool _started;
+
+    /// <summary>How long a capture that failed after a successful start may keep recovering.</summary>
+    private static readonly TimeSpan RecoveryWindow = TimeSpan.FromSeconds(20);
 
     public string ActiveEncoder { get; private set; } = "none";
     public string ActiveCapture { get; private set; } = "none";
@@ -31,11 +37,16 @@ public sealed class VideoPipeline : IAsyncDisposable
     public event Action<Exception>? Failed;
 
     public VideoPipeline(MediaOptions options, Action<byte[], uint, int> onRtp, Action<string>? log = null)
+        : this(options, onRtp, log, null) { }
+
+    internal VideoPipeline(MediaOptions options, Action<byte[], uint, int> onRtp, Action<string>? log,
+        ICaptureProcessFactory? factory)
     {
         options.Validate();
         _options = options;
         _onRtp = onRtp ?? throw new ArgumentNullException(nameof(onRtp));
         _log = log ?? (_ => { });
+        _factory = factory ?? LocalCaptureProcessFactory.Instance;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
@@ -46,60 +57,146 @@ public sealed class VideoPipeline : IAsyncDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_started) throw new InvalidOperationException("Video capture has already started.");
             _started = true;
+            _lifetime = cancellationToken;
             var errors = new List<string>();
-            foreach (var candidate in GetCandidates(_options))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var attempt = new CaptureAttempt(_options, candidate, _onRtp, cancellationToken);
-                try
-                {
-                    _log($"Trying {candidate.Encoder} with {candidate.Capture} capture…");
-                    await attempt.StartAsync();
-                    _attempt = attempt;
-                    ActiveEncoder = candidate.Encoder;
-                    ActiveCapture = candidate.Capture;
-                    workingPaths[CacheKey(_options)] = candidate;
-                    _log($"Video ready: {ActiveCapture} → {ActiveEncoder}, {_options.Fps} FPS, {_options.BitrateKbps} kbps, width ≤ {_options.MaxWidth}.");
-                    _ = ObserveAsync(attempt);
-                    return;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-                {
-                    var detail = attempt.ErrorDetail;
-                    errors.Add($"{candidate.Capture}/{candidate.Encoder}: {ex.Message} {detail}");
-                    _log($"Unavailable: {candidate.Capture}/{candidate.Encoder}: {detail.OrElse(ex.Message)}");
-                }
-                finally
-                {
-                    if (_attempt != attempt) await attempt.DisposeAsync();
-                }
-            }
-            throw new InvalidOperationException("No capture/encoder combination produced H264 RTP.\n" + string.Join("\n", errors));
+            var attempt = await TryStartAnyAsync(cancellationToken, errors)
+                ?? throw new InvalidOperationException("No capture/encoder combination produced H264 RTP.\n" + string.Join("\n", errors));
+            _attempt = attempt;
+            _ = ObserveAsync(attempt);
         }
         finally { _gate.Release(); }
     }
+
+    /// <summary>Starts the first capture/encoder combination that produces two complete frames.</summary>
+    private async Task<CaptureAttempt?> TryStartAnyAsync(CancellationToken cancellationToken, List<string> errors)
+    {
+        foreach (var candidate in GetCandidates(_options))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var attempt = new CaptureAttempt(_options, candidate, OnPacket, _factory, cancellationToken);
+            var started = false;
+            try
+            {
+                _log($"Trying {candidate.Encoder} with {candidate.Capture} capture…");
+                // A new encoder starts a new RTP timeline; keep the one the consumer sees continuous.
+                _splicer.MarkDiscontinuity();
+                await attempt.StartAsync();
+                attempt.Restarted += _splicer.MarkDiscontinuity;
+                ActiveEncoder = candidate.Encoder;
+                ActiveCapture = candidate.Capture;
+                workingPaths[CacheKey(_options)] = candidate;
+                _log($"Video ready: {ActiveCapture} → {ActiveEncoder}, {_options.Fps} FPS, {_options.BitrateKbps} kbps, width ≤ {_options.MaxWidth}.");
+                started = true;
+                return attempt;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                var detail = attempt.ErrorDetail;
+                errors.Add($"{candidate.Capture}/{candidate.Encoder}: {ex.Message} {detail}");
+                _log($"Unavailable: {candidate.Capture}/{candidate.Encoder}: {detail.OrElse(ex.Message)}");
+            }
+            finally
+            {
+                if (!started) await attempt.DisposeAsync();
+            }
+        }
+        return null;
+    }
+
+    private void OnPacket(byte[] payload, uint timestamp, int marker) =>
+        _onRtp(payload, _splicer.Map(timestamp, Stopwatch.GetTimestamp()), marker);
 
     private async Task ObserveAsync(CaptureAttempt attempt)
     {
         try
         {
-            await attempt.Completion;
-            if (!attempt.IsStopping) throw new IOException("Video capture stopped unexpectedly. " + attempt.ErrorDetail);
-        }
-        catch (Exception ex) when (attempt.IsStopping)
-        {
-            _ = ex;
-        }
-        catch (Exception ex)
-        {
-            _log("Video capture failed: " + ex.Message);
-            try { Failed?.Invoke(ex); } catch { /* A consumer must not prevent media cleanup. */ }
+            while (true)
+            {
+                Exception? failure = null;
+                try
+                {
+                    await attempt.Completion;
+                    if (!attempt.IsStopping) failure = new IOException("Video capture stopped unexpectedly. " + attempt.ErrorDetail);
+                }
+                catch (Exception ex) when (attempt.IsStopping)
+                {
+                    _ = ex;
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+                if (failure is null) return;
+                var recovered = await TryRecoverAsync(attempt, failure);
+                if (recovered is null)
+                {
+                    _log("Video capture failed: " + failure.Message);
+                    try { Failed?.Invoke(failure); } catch { /* A consumer must not prevent media cleanup. */ }
+                    return;
+                }
+                attempt = recovered;
+            }
         }
         finally
         {
             await attempt.DisposeAsync();
             _completion.TrySetResult();
         }
+    }
+
+    /// <summary>
+    /// Restarts capture after it was interrupted mid-session, for example by a UAC prompt, the lock screen or
+    /// an encoder driver reset, without ending the remote session.
+    /// </summary>
+    private async Task<CaptureAttempt?> TryRecoverAsync(CaptureAttempt failed, Exception failure)
+    {
+        if (_options.TestSource || _disposed || _lifetime.IsCancellationRequested) return null;
+        _log($"Video capture interrupted: {failure.Message} Recovering…");
+        await failed.DisposeAsync();
+        var budget = Stopwatch.StartNew();
+        var delay = 250;
+        try
+        {
+            while (!_disposed && budget.Elapsed < RecoveryWindow)
+            {
+                if (!_factory.FollowsDesktopSwitches && InteractiveDesktop.IsSecureDesktopActive())
+                {
+                    // A user-level process cannot capture the lock screen, UAC or Ctrl+Alt+Del. Keep the
+                    // session alive and resume when the secure desktop closes; waiting is not a failure.
+                    budget.Restart();
+                    await Task.Delay(250, _lifetime);
+                    continue;
+                }
+                var errors = new List<string>();
+                try
+                {
+                    var next = await TryStartAnyAsync(_lifetime, errors);
+                    if (next is not null)
+                    {
+                        await _gate.WaitAsync(_lifetime);
+                        try
+                        {
+                            if (_disposed)
+                            {
+                                await next.DisposeAsync();
+                                return null;
+                            }
+                            _attempt = next;
+                        }
+                        finally { _gate.Release(); }
+                        return next;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _log("Video recovery attempt failed: " + ex.Message);
+                }
+                await Task.Delay(delay, _lifetime);
+                delay = Math.Min(2000, delay * 2);
+            }
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        return null;
     }
 
     public async ValueTask DisposeAsync()
@@ -123,7 +220,7 @@ public sealed class VideoPipeline : IAsyncDisposable
         foreach (var candidate in GetCandidates(options))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await using var attempt = new CaptureAttempt(options, candidate, (_, _, _) => { }, cancellationToken);
+            await using var attempt = new CaptureAttempt(options, candidate, (_, _, _) => { }, LocalCaptureProcessFactory.Instance, cancellationToken);
             try
             {
                 await attempt.StartAsync();
@@ -257,28 +354,30 @@ public sealed class VideoPipeline : IAsyncDisposable
         private readonly MediaOptions _options;
         private readonly CaptureCandidate _candidate;
         private readonly Action<byte[], uint, int> _send;
+        private readonly ICaptureProcessFactory _factory;
         private readonly CancellationTokenSource _stop;
         private readonly CancellationToken _callerCancellation;
         private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly Queue<string> _errors = new();
         private readonly SemaphoreSlim _disposeGate = new(1, 1);
-        private Process? _process;
-        private ChildProcessJob? _job;
+        private ICaptureProcess? _process;
         private UdpClient? _socket;
-        private Task _stderr = Task.CompletedTask;
         private Task _receive = Task.CompletedTask;
         private Task _completion = Task.CompletedTask;
         private CancellationTokenRegistration _cancelRegistration;
         private bool _disposed;
         public Task Completion => _completion;
         public bool IsStopping => _disposed || _callerCancellation.IsCancellationRequested;
-        public string ErrorDetail { get { lock (_errors) return string.Join(" | ", _errors); } }
+        public string ErrorDetail => _process?.ErrorDetail ?? "";
+        /// <summary>Raised when the desktop agent restarted capture on another desktop.</summary>
+        public event Action? Restarted;
 
-        public CaptureAttempt(MediaOptions options, CaptureCandidate candidate, Action<byte[], uint, int> send, CancellationToken cancellationToken)
+        public CaptureAttempt(MediaOptions options, CaptureCandidate candidate, Action<byte[], uint, int> send,
+            ICaptureProcessFactory factory, CancellationToken cancellationToken)
         {
             _options = options;
             _candidate = candidate;
             _send = send;
+            _factory = factory;
             _callerCancellation = cancellationToken;
             _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         }
@@ -288,44 +387,13 @@ public sealed class VideoPipeline : IAsyncDisposable
             _socket = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
             _socket.Client.ReceiveBufferSize = 256 * 1024;
             var port = ((IPEndPoint)_socket.Client.LocalEndPoint!).Port;
-            var info = new ProcessStartInfo(_options.FfmpegPath)
-            {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
-                RedirectStandardOutput = true
-            };
-            foreach (var arg in BuildArguments(_options, _candidate, port)) info.ArgumentList.Add(arg);
-            _process = Process.Start(info) ?? throw new IOException("Could not start FFmpeg.");
-            _job = new ChildProcessJob(_process);
-            _cancelRegistration = _stop.Token.Register(KillProcess);
-            _stderr = DrainAsync(_process.StandardError, true);
-            var stdout = DrainAsync(_process.StandardOutput, false);
+            _process = await _factory.StartAsync(_options, _candidate, port, _stop.Token);
+            _process.Restarted += () => Restarted?.Invoke();
+            _cancelRegistration = _stop.Token.Register(_process.Kill);
             _receive = ReceiveAsync();
-            _completion = MonitorAsync(stdout);
+            _completion = MonitorAsync();
             try { await _ready.Task.WaitAsync(TimeSpan.FromSeconds(_options.StartupTimeoutSeconds), _stop.Token); }
             catch (TimeoutException) { throw new TimeoutException($"No complete video frames within {_options.StartupTimeoutSeconds} seconds."); }
-        }
-
-        private async Task DrainAsync(StreamReader reader, bool keep)
-        {
-            // Reading chunks bounds memory even when an encoder emits a huge line without newlines.
-            var buffer = new char[1024];
-            try
-            {
-                int n;
-                while ((n = await reader.ReadAsync(buffer)) > 0)
-                {
-                    if (!keep) continue;
-                    var message = new string(buffer, 0, n).Trim();
-                    if (message.Length == 0) continue;
-                    lock (_errors)
-                    {
-                        _errors.Enqueue(message);
-                        while (_errors.Count > 8) _errors.Dequeue();
-                    }
-                }
-            }
-            catch (IOException) { }
-            catch (ObjectDisposedException) { }
         }
 
         private async Task ReceiveAsync()
@@ -346,17 +414,18 @@ public sealed class VideoPipeline : IAsyncDisposable
             catch (ObjectDisposedException) when (_stop.IsCancellationRequested) { }
         }
 
-        private async Task MonitorAsync(Task stdout)
+        private async Task MonitorAsync()
         {
+            var process = _process!;
             try
             {
-                var exit = _process!.WaitForExitAsync();
+                var exit = process.Exited;
                 await Task.WhenAny(exit, _receive);
                 if (!_stop.IsCancellationRequested)
                 {
                     if (_receive.IsFaulted) await _receive;
-                    await _stderr.WaitAsync(TimeSpan.FromSeconds(1));
-                    throw new IOException("FFmpeg exited or stopped sending RTP. " + ErrorDetail);
+                    try { await exit.WaitAsync(TimeSpan.FromSeconds(1)); } catch (TimeoutException) { }
+                    throw new IOException("FFmpeg exited or stopped sending RTP. " + process.ErrorDetail);
                 }
             }
             catch (Exception ex)
@@ -366,17 +435,10 @@ public sealed class VideoPipeline : IAsyncDisposable
             }
             finally
             {
-                KillProcess();
+                process.Kill();
                 _stop.Cancel();
-                try { await Task.WhenAll(_stderr, stdout).WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+                try { await process.Exited.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
             }
-        }
-
-        private void KillProcess()
-        {
-            try { if (_process is { HasExited: false }) _process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-            catch (System.ComponentModel.Win32Exception) { }
         }
 
         public async ValueTask DisposeAsync()
@@ -387,16 +449,14 @@ public sealed class VideoPipeline : IAsyncDisposable
                 if (_disposed) return;
                 _disposed = true;
                 _stop.Cancel();
-                KillProcess();
+                _process?.Kill();
                 _socket?.Dispose();
-                try { await Task.WhenAll(_completion, _receive, _stderr).WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+                try { await Task.WhenAll(_completion, _receive).WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
                 if (_process is not null)
                 {
-                    try { await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
-                    _process.Dispose();
+                    try { await _process.DisposeAsync(); } catch { }
                 }
                 _cancelRegistration.Dispose();
-                _job?.Dispose();
             }
             finally { _disposeGate.Release(); }
         }

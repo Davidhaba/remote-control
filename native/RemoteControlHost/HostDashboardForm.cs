@@ -15,17 +15,25 @@ internal sealed class HostDashboardForm : Form
     private readonly Label connectionStatus = new();
     private readonly Label relayIdentifier = new();
     private readonly Button copyRelayIdentifier = new();
+    private readonly Label fullControlIndicator = new();
+    private readonly Label fullControlText = new();
+    private readonly Button fullControlSetup = new();
+    private readonly Button fullControlRemove = new();
+    private FullControlStatus? fullControlStatus;
+    private bool fullControlBusy;
 
     internal HostDashboardForm(
         HostOptions options,
         Action openInvitations,
         Action openLogs,
-        Action exitHost)
+        Action exitHost,
+        Action? setupFullControl = null,
+        Action? removeFullControl = null)
     {
         Text = "Remote Control Host";
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(720, 560);
-        ClientSize = new Size(840, 620);
+        MinimumSize = new Size(720, 600);
+        ClientSize = new Size(840, 700);
         Font = new Font("Segoe UI", 9.5f);
         BackColor = Canvas;
         ForeColor = Foreground;
@@ -35,13 +43,14 @@ internal sealed class HostDashboardForm : Form
             Dock = DockStyle.Fill,
             Padding = new Padding(28),
             ColumnCount = 1,
-            RowCount = 5,
+            RowCount = 6,
             BackColor = Canvas,
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         Controls.Add(root);
@@ -118,6 +127,8 @@ internal sealed class HostDashboardForm : Form
         details.Controls.Add(CreateConnectionCard(options.Password), 1, 0);
         root.Controls.Add(details, 0, 2);
 
+        root.Controls.Add(CreateFullControlPanel(setupFullControl, removeFullControl), 0, 3);
+
         var actions = new FlowLayoutPanel
         {
             AutoSize = true,
@@ -129,7 +140,7 @@ internal sealed class HostDashboardForm : Form
         actions.Controls.Add(CreateButton("Manage invitations", openInvitations, primary: true));
         actions.Controls.Add(CreateButton("Open logs", openLogs, primary: false));
         actions.Controls.Add(CreateButton("Exit host", exitHost, primary: false));
-        root.Controls.Add(actions, 0, 3);
+        root.Controls.Add(actions, 0, 4);
 
         root.Controls.Add(new Label
         {
@@ -137,7 +148,7 @@ internal sealed class HostDashboardForm : Form
             AutoSize = true,
             ForeColor = Muted,
             Margin = new Padding(0),
-        }, 0, 4);
+        }, 0, 5);
 
         FormClosing += (_, e) =>
         {
@@ -162,6 +173,96 @@ internal sealed class HostDashboardForm : Form
     {
         relayIdentifier.Text = string.IsNullOrEmpty(value) ? "Waiting for relay…" : value;
         copyRelayIdentifier.Enabled = !string.IsNullOrEmpty(value);
+    }
+
+    internal void SetFullControlStatus(FullControlStatus status)
+    {
+        fullControlStatus = status;
+        fullControlText.Text = status.State switch
+        {
+            FullControlState.NotInstalled =>
+                "Full Control is not installed. Protected screens and elevated apps are unavailable.",
+            _ => status.Message,
+        };
+        fullControlIndicator.ForeColor = status.State switch
+        {
+            FullControlState.Active => Accent,
+            FullControlState.Connecting => Color.FromArgb(232, 183, 91),
+            FullControlState.NotInstalled or FullControlState.Disabled => Color.FromArgb(232, 183, 91),
+            _ => Color.FromArgb(242, 123, 123),
+        };
+        var installed = status.State is FullControlState.Active or FullControlState.ServiceStopped
+            or FullControlState.NotAuthorized or FullControlState.UpdateRequired or FullControlState.Error;
+        fullControlSetup.Text = status.State switch
+        {
+            FullControlState.NotInstalled => "Install Full Control",
+            FullControlState.UpdateRequired => "Update Full Control",
+            _ => "Repair Full Control",
+        };
+        fullControlSetup.Visible = status.State is not (FullControlState.Active or FullControlState.Disabled or FullControlState.Connecting);
+        fullControlRemove.Visible = installed;
+        UpdateFullControlButtons();
+    }
+
+    internal void SetFullControlBusy(bool busy)
+    {
+        fullControlBusy = busy;
+        if (busy) fullControlText.Text = "Waiting for administrator approval and setup…";
+        else if (fullControlStatus is not null) SetFullControlStatus(fullControlStatus);
+        UpdateFullControlButtons();
+    }
+
+    private void UpdateFullControlButtons()
+    {
+        fullControlSetup.Enabled = !fullControlBusy;
+        fullControlRemove.Enabled = !fullControlBusy;
+    }
+
+    /// <summary>Status line plus actions to install, repair or remove the full-control service.</summary>
+    private Control CreateFullControlPanel(Action? setup, Action? remove)
+    {
+        var panel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 4,
+            RowCount = 1,
+            BackColor = Surface,
+            Padding = new Padding(14, 10, 14, 10),
+            Margin = new Padding(0, 0, 0, 16),
+            Visible = setup is not null || remove is not null,
+        };
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 26));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        fullControlIndicator.Text = "●";
+        fullControlIndicator.AutoSize = true;
+        fullControlIndicator.ForeColor = Color.FromArgb(232, 183, 91);
+        fullControlIndicator.Font = new Font(Font.FontFamily, 13, FontStyle.Bold);
+        fullControlIndicator.Anchor = AnchorStyles.Left;
+        fullControlText.Text = "Looking for the full-control service…";
+        fullControlText.AutoSize = true;
+        fullControlText.ForeColor = Foreground;
+        fullControlText.Anchor = AnchorStyles.Left;
+        fullControlText.MaximumSize = new Size(480, 0);
+        panel.SizeChanged += (_, _) => fullControlText.MaximumSize = new Size(Math.Max(220, panel.Width - 440), 0);
+        fullControlSetup.Text = "Install Full Control";
+        StyleButton(fullControlSetup, primary: true);
+        fullControlSetup.Anchor = AnchorStyles.Right;
+        fullControlSetup.Visible = false;
+        fullControlSetup.Click += (_, _) => setup?.Invoke();
+        fullControlRemove.Text = "Remove";
+        StyleButton(fullControlRemove, primary: false);
+        fullControlRemove.Anchor = AnchorStyles.Right;
+        fullControlRemove.Visible = false;
+        fullControlRemove.Click += (_, _) => remove?.Invoke();
+        panel.Controls.Add(fullControlIndicator, 0, 0);
+        panel.Controls.Add(fullControlText, 1, 0);
+        panel.Controls.Add(fullControlSetup, 2, 0);
+        panel.Controls.Add(fullControlRemove, 3, 0);
+        return panel;
     }
 
     private Control CreateHostCard(HostOptions options)

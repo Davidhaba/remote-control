@@ -9,13 +9,14 @@ namespace RemoteControlHost;
 internal sealed class ChildProcessJob : IDisposable
 {
     private readonly SafeFileHandle handle;
-    public ChildProcessJob(Process child)
+    public ChildProcessJob(Process child) : this(child.Handle) { }
+    public ChildProcessJob(nint processHandle)
     {
         handle = CreateJobObject(0, null);
         if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
         var limits = new ExtendedLimit { Basic = new BasicLimit { Flags = 0x2000 } }; // KILL_ON_JOB_CLOSE
         if (!SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimit>()) ||
-            !AssignProcessToJobObject(handle, child.Handle))
+            !AssignProcessToJobObject(handle, processHandle))
         {
             var error = Marshal.GetLastWin32Error(); handle.Dispose();
             throw new Win32Exception(error, "Cannot supervise the capture process.");

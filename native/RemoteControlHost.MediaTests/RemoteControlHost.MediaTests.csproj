@@ -8,6 +8,12 @@
   <ItemGroup>
     <Compile Include="../RemoteControlHost/MediaOptions.cs" Link="MediaOptions.cs" />
     <Compile Include="../RemoteControlHost/VideoPipeline.cs" Link="VideoPipeline.cs" />
+    <Compile Include="../RemoteControlHost/CaptureProcess.cs" Link="CaptureProcess.cs" />
+    <Compile Include="../RemoteControlHost/InteractiveDesktop.cs" Link="InteractiveDesktop.cs" />
+    <Compile Include="../RemoteControlHost/NativeInput.cs" Link="NativeInput.cs" />
+    <Compile Include="../RemoteControlHost/AgentProtocol.cs" Link="AgentProtocol.cs" />
+    <Compile Include="../RemoteControlHost/ServiceConfiguration.cs" Link="ServiceConfiguration.cs" />
+    <Compile Include="../RemoteControlHost/Elevation.cs" Link="Elevation.cs" />
     <Compile Include="../RemoteControlHost/AudioPipeline.cs" Link="AudioPipeline.cs" />
     <Compile Include="../RemoteControlHost/ChildProcessJob.cs" Link="ChildProcessJob.cs" />
     <Compile Include="../RemoteControlHost/DisplayGeometry.cs" Link="DisplayGeometry.cs" />
