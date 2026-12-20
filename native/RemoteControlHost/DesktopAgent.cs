@@ -176,7 +176,7 @@ internal sealed class AgentServer
         }
         await channel.SendJsonAsync(new
         {
-            type = "hello_ok", protocol = AgentProtocol.Version,
+            type = "hello_ok", protocol = AgentProtocol.Version, touchInjection = true,
             agent = typeof(AgentServer).Assembly.GetName().Version?.ToString() ?? "",
             system = Elevation.IsSystem(), session = sessionId,
             desktop = InteractiveDesktop.GetInputDesktopName(),
@@ -198,7 +198,8 @@ internal sealed class AgentServer
                 type = "cursor", available = snapshot.Available, width = snapshot.Width, height = snapshot.Height,
                 hotspotX = snapshot.HotspotX, hotspotY = snapshot.HotspotY, image = snapshot.Image,
             }),
-            message => Notify(new { type = "input_error", message }));
+            message => Notify(new { type = "input_error", message }),
+            () => Notify(new { type = "touch_fallback" }));
         await using var capture = new CaptureSupervisor(channel, ffmpegPath, () => worker.CurrentDesktop, token);
         var rejectedBatches = 0;
         try
@@ -211,6 +212,12 @@ internal sealed class AgentServer
                 {
                     if (AgentProtocol.TryDecodeInput(frame.Value.Payload, out var events)) worker.Enqueue(events);
                     else if (++rejectedBatches <= 3) HostLog.Error("Rejected an invalid input batch.");
+                    continue;
+                }
+                if (frame.Value.Kind == AgentProtocol.TouchFrame)
+                {
+                    if (AgentProtocol.TryDecodeTouch(frame.Value.Payload, out var contacts)) worker.EnqueueTouch(contacts);
+                    else if (++rejectedBatches <= 3) HostLog.Error("Rejected an invalid touch batch.");
                     continue;
                 }
                 if (frame.Value.Kind != AgentProtocol.JsonFrame) continue;
@@ -240,7 +247,7 @@ internal sealed class AgentServer
         {
             session.Cancel();
             worker.ReleaseAll();
-            HostLog.Info("Client disconnected; held keys and buttons were released.");
+            HostLog.Info("Client disconnected. Releasing held keys, buttons and contacts.");
         }
     }
 
@@ -261,10 +268,13 @@ internal sealed class DesktopWorker : IDisposable
         MouseRightUp = 0x0010, MouseMiddleDown = 0x0020, MouseMiddleUp = 0x0040;
     private abstract record Work;
     private sealed record InputWork(NativeInput.INPUT[] Events) : Work;
+    private sealed record TouchWork(TouchContact[] Contacts) : Work;
     private sealed record ReleaseWork : Work;
 
     private readonly BlockingCollection<Work> queue = new(new ConcurrentQueue<Work>(), 4096);
     private readonly Thread thread;
+    private readonly InteractiveDesktop.Binding binding = new();
+    private readonly TouchInjector touch;
     private readonly CursorCapture cursor = new();
     private readonly Dictionary<ulong, NativeInput.INPUT> pressedKeys = [];
     private readonly HashSet<uint> pressedButtons = [];
@@ -276,11 +286,22 @@ internal sealed class DesktopWorker : IDisposable
     private long lastError;
     private volatile bool stop;
 
-    internal DesktopWorker(Action<string> desktopChanged, Action<CursorSnapshot> cursorChanged, Action<string> failed)
+    internal DesktopWorker(Action<string> desktopChanged, Action<CursorSnapshot> cursorChanged, Action<string> failed,
+        Action touchFallback)
     {
         this.desktopChanged = desktopChanged;
         this.cursorChanged = cursorChanged;
         this.failed = failed;
+        // Lazy user32 initialization and all touch operations stay on Run's windowless thread.
+        touch = new TouchInjector(contact => Inject(binding, [contact.AsMouse()], touchMouse: true), error =>
+        {
+            ReportError($"Windows touch unavailable on '{binding.Name}' (error {error}). Using mouse input.");
+            touchFallback();
+        }, error =>
+        {
+            ReportError($"InjectTouchInput failed on '{binding.Name}' (error {error}).");
+            return !Sync(binding);
+        });
         thread = new Thread(Run) { IsBackground = true, Name = "Desktop agent input" };
         thread.Start();
     }
@@ -293,19 +314,38 @@ internal sealed class DesktopWorker : IDisposable
         if (!queue.TryAdd(new InputWork(events))) ReportError("The input queue is full; input was dropped.");
     }
 
-    internal void ReleaseAll() => queue.TryAdd(new ReleaseWork());
+    internal void EnqueueTouch(TouchContact[] contacts)
+    {
+        var work = new TouchWork(contacts);
+        // Leave capacity for keys and transitions. Dropped moves never change the injector's snapshot.
+        if (Array.TrueForAll(contacts, c => c.Action == TouchAction.Move))
+        {
+            if (queue.Count < 32) queue.TryAdd(work);
+        }
+        else queue.Add(work);
+    }
+
+    internal void ReleaseAll() => queue.Add(new ReleaseWork());
 
     internal void ResetCursor() => resetCursor = true;
 
     private void Run()
     {
-        using var binding = new InteractiveDesktop.Binding();
+        using (binding)
+        {
+            try { ProcessQueue(); }
+            finally { ReleaseHeldInput(binding); }
+        }
+    }
+
+    private void ProcessQueue()
+    {
         long lastSync = 0, lastCursor = 0;
         while (!stop)
         {
-            queue.TryTake(out var work, 50);
+            queue.TryTake(out var work, TouchInjector.RefreshMs);
             var now = Environment.TickCount64;
-            if (work is not null || now - lastSync >= 100)
+            if (work is not null || touch.NeedsRefresh || now - lastSync >= 100)
             {
                 Sync(binding);
                 lastSync = now;
@@ -313,40 +353,45 @@ internal sealed class DesktopWorker : IDisposable
             switch (work)
             {
                 case InputWork input: Inject(binding, input.Events); break;
+                case TouchWork contacts: touch.Apply(contacts.Contacts); break;
                 case ReleaseWork: ReleaseHeldInput(binding); break;
             }
+            touch.Refresh();
             if (now - lastCursor >= 150 || resetCursor)
             {
                 ReadCursor();
                 lastCursor = now;
             }
         }
-        ReleaseHeldInput(binding);
     }
 
-    private void Sync(InteractiveDesktop.Binding binding)
+    // True means a different desktop is active. Never replay a previous desktop's gesture there.
+    private bool Sync(InteractiveDesktop.Binding binding)
     {
         if (binding.TrySync(out var changed))
         {
-            if (!changed) return;
+            if (!changed) return false;
+            touch.ReleaseAll(canceled: true);
             currentDesktop = binding.Name;
             HostLog.Info($"Input desktop: {binding.Name}");
             cursor.Reset();
             resetCursor = true;
             desktopChanged(binding.Name ?? "");
-            return;
+            return true;
         }
         ReportError($"Cannot attach to the input desktop (error {binding.LastError}).");
+        return false;
     }
 
-    private void Inject(InteractiveDesktop.Binding binding, NativeInput.INPUT[] events)
+    private void Inject(InteractiveDesktop.Binding binding, NativeInput.INPUT[] events, bool touchMouse = false)
     {
         var sent = (int)NativeInput.SendInput((uint)events.Length, events, NativeInput.InputSize);
         if (sent < events.Length)
         {
             var error = Marshal.GetLastWin32Error();
             // The input desktop may have switched between the check and the call: re-attach and retry once.
-            Sync(binding);
+            // A touch-derived press or drag belongs only to its original desktop.
+            if (Sync(binding) && touchMouse && (events[0].data.mouse.flags & MouseLeftUp) == 0) return;
             var remaining = events[sent..];
             var retried = (int)NativeInput.SendInput((uint)remaining.Length, remaining, NativeInput.InputSize);
             Track(events.AsSpan(0, sent + retried));
@@ -384,6 +429,7 @@ internal sealed class DesktopWorker : IDisposable
 
     private void ReleaseHeldInput(InteractiveDesktop.Binding binding)
     {
+        touch.ReleaseAll(canceled: true);
         if (pressedKeys.Count == 0 && pressedButtons.Count == 0) return;
         Sync(binding);
         var releases = new List<NativeInput.INPUT>();

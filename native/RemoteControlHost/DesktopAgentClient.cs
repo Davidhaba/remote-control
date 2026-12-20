@@ -60,6 +60,7 @@ internal sealed class FullControlClient : IAsyncDisposable
 
     internal FullControlStatus Status => status;
     internal bool IsActive => connection is not null;
+    internal bool TouchAvailable => connection is { TouchInjection: true };
     /// <summary>True when Windows policy lets the service send Ctrl+Alt+Del.</summary>
     internal bool SasAvailable => sasAllowed && IsActive;
     internal ICaptureProcessFactory CaptureFactory { get; }
@@ -69,6 +70,7 @@ internal sealed class FullControlClient : IAsyncDisposable
     /// <summary>The agent link ended; callers should release keys they believe are held.</summary>
     internal event Action? Disconnected;
     internal event Action<string, bool>? DesktopChanged;
+    internal event Action? TouchFallback;
 
     private void SetStatus(FullControlStatus next)
     {
@@ -79,14 +81,22 @@ internal sealed class FullControlClient : IAsyncDisposable
         catch (Exception ex) { log("Full control status handler failed: " + ex.Message); }
     }
 
-    internal bool TrySendInput(NativeInput.INPUT[] events)
+    internal bool TrySendInput(NativeInput.INPUT[] events, bool reliable = false)
     {
         var link = connection;
         return link is not null && events.Length <= AgentProtocol.MaxInputEvents
-            && link.TryEnqueue(AgentProtocol.InputFrame, AgentProtocol.EncodeInput(events));
+            && link.TryEnqueue(AgentProtocol.InputFrame, AgentProtocol.EncodeInput(events), reliable);
     }
 
-    internal void ReleaseAllInput() => connection?.TrySendJson(new { type = "release_all" });
+    internal bool TrySendTouch(TouchContact[] contacts)
+    {
+        var link = connection;
+        if (link is not { TouchInjection: true }) return false;
+        var move = Array.TrueForAll(contacts, c => c.Action == TouchAction.Move);
+        return link.TryEnqueue(AgentProtocol.TouchFrame, AgentProtocol.EncodeTouch(contacts), reliable: !move) || move;
+    }
+
+    internal void ReleaseAllInput() => connection?.TrySendJson(new { type = "release_all" }, reliable: true);
 
     internal void ResetCursor()
     {
@@ -227,6 +237,7 @@ internal sealed class FullControlClient : IAsyncDisposable
             type = "hello", protocol = AgentProtocol.Version,
             host = typeof(FullControlClient).Assembly.GetName().Version?.ToString() ?? "",
         }, cancellationToken);
+        bool touchInjection;
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
             timeout.CancelAfter(TimeSpan.FromSeconds(5));
@@ -235,9 +246,11 @@ internal sealed class FullControlClient : IAsyncDisposable
             using var document = AgentProtocol.ParseJson(reply.Value.Payload);
             if (document.RootElement.ReadText("type") != "hello_ok")
                 throw new IOException("The desktop agent refused this host.");
+            touchInjection = document.RootElement.TryGetProperty("touchInjection", out var touch)
+                && touch.ValueKind == JsonValueKind.True;
             log($"Desktop agent {document.RootElement.ReadText("agent")} ready on desktop '{document.RootElement.ReadText("desktop")}'.");
         }
-        var link = new Connection(channel);
+        var link = new Connection(channel, touchInjection);
         connection = link;
         cursor.Reset();
         link.TrySendJson(new { type = "cursor_reset" });
@@ -273,6 +286,7 @@ internal sealed class FullControlClient : IAsyncDisposable
                 break;
             case "cursor": cursor.Update(ParseCursor(message)); break;
             case "input_error": log("Desktop agent: " + message.ReadText("message")); break;
+            case "touch_fallback": TouchFallback?.Invoke(); break;
             default:
                 if (type.StartsWith("capture_", StringComparison.Ordinal) && message.TryGetInt("id", out var id))
                 {
@@ -337,16 +351,25 @@ internal sealed class FullControlClient : IAsyncDisposable
     }
 
     /// <summary>One live link: an ordered outbound queue, a reader and a heartbeat.</summary>
-    private sealed class Connection(FrameChannel channel)
+    private sealed class Connection(FrameChannel channel, bool touchInjection)
     {
+        internal bool TouchInjection { get; } = touchInjection;
         private readonly Channel<(byte Kind, byte[] Payload)> outbound = Channel.CreateBounded<(byte, byte[])>(
             new BoundedChannelOptions(4096) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
         private long lastPong = Environment.TickCount64;
 
-        internal bool TryEnqueue(byte kind, byte[] payload) => outbound.Writer.TryWrite((kind, payload));
+        internal bool TryEnqueue(byte kind, byte[] payload, bool reliable = false)
+        {
+            if (kind == AgentProtocol.TouchFrame && !reliable && outbound.Reader.Count >= 32) return false;
+            if (outbound.Writer.TryWrite((kind, payload))) return true;
+            if (!reliable) return false;
+            // Apply backpressure only to transitions. Disconnect completes the writer and releases waiters.
+            try { outbound.Writer.WriteAsync((kind, payload)).AsTask().GetAwaiter().GetResult(); return true; }
+            catch (ChannelClosedException) { return false; }
+        }
 
-        internal bool TrySendJson(object message) =>
-            TryEnqueue(AgentProtocol.JsonFrame, JsonSerializer.SerializeToUtf8Bytes(message));
+        internal bool TrySendJson(object message, bool reliable = false) =>
+            TryEnqueue(AgentProtocol.JsonFrame, JsonSerializer.SerializeToUtf8Bytes(message), reliable);
 
         internal void NotePong() => Volatile.Write(ref lastPong, Environment.TickCount64);
 

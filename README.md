@@ -159,11 +159,18 @@ Each successful combined build increments `release/build_number.txt` once. Both 
 
 By default, `build_host.py` generates version resources through `tools/windows_version.py` and signs each executable with SHA256 Authenticode through `tools/sign_release.ps1` before packaging it. Both architectures use the same signing certificate. `--unsigned` skips signing for local-only builds and does not replace the public certificate.
 
-If `release/RemoteControlCertificate.crt` exists, its matching private key must be available in `Cert:\CurrentUser\My`. Without an existing CRT, the build reuses a valid `CN=Remote Control Server` code-signing certificate or creates a self-signed certificate. A missing key, expired certificate, or signing error stops the build.
+If `release/RemoteControlCertificate.crt` exists, its matching private key must be available and usable in `Cert:\CurrentUser\My`. If Windows reports that the keyset is missing, restore the matching password-protected PFX backup from `%LOCALAPPDATA%\RemoteControlHost\signing`:
+
+```powershell
+$password = Read-Host 'PFX password' -AsSecureString
+Import-PfxCertificate -FilePath "$env:LOCALAPPDATA\RemoteControlHost\signing\RemoteControlSigning-<thumbprint>.pfx" -CertStoreLocation Cert:\CurrentUser\My -Password $password
+```
+
+Replace `<thumbprint>` with the certificate thumbprint from the build error. Without an existing CRT, the build reuses a valid `CN=Remote Control Server` code-signing certificate or creates a self-signed certificate. A missing or unusable key, expired certificate, or signing error stops the build before publishing.
 
 To create a replacement signing certificate with an exportable private key, run `.\tools\setup_release_signing.ps1` from PowerShell. It asks for a PFX password, installs the certificate for the current Windows user, saves an encrypted PFX backup under `%LOCALAPPDATA%\RemoteControlHost\signing`, backs up the old public CRT there, and updates `release/RemoteControlCertificate.crt`. The user-level `RC_SIGNING_THUMBPRINT` is set so normal release builds select this certificate and sign automatically. Then run `python build_host.py --versioned-output`. Back up the PFX and password separately; never commit or publish the PFX. Users who trusted the previous self-signed certificate must install the replacement public certificate.
 
-Set `RC_SIGNING_THUMBPRINT` to select a different code-signing certificate. Independent builds require their own signing key; the public CRT cannot be used to sign files. Only the public certificate is included in releases; the password-protected PFX backup remains outside the repository. Signatures are not timestamped, so their validity depends on the certificate's validity period.
+Set `RC_SIGNING_THUMBPRINT` to select a different code-signing certificate. A process-level value overrides the user-level setting and can remain stale in an already-open terminal; clear it with `Remove-Item Env:RC_SIGNING_THUMBPRINT` or open a new terminal after changing the user-level value. Independent builds require their own signing key; the public CRT cannot be used to sign files. Only the public certificate is included in releases; the password-protected PFX backup remains outside the repository. Signatures are not timestamped, so their validity depends on the certificate's validity period.
 
 ### Publish release assets
 

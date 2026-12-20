@@ -1,9 +1,11 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Concentus;
 using RemoteControlHost;
+using static RemoteControlHost.NativeInput;
 
 var tests = 0;
 void Check(bool condition, string description)
@@ -128,6 +130,167 @@ ReadFeedback(paddedFeedback);
 Check(requests.SequenceEqual(new ushort[] { 20 }), "valid final RTCP padding accepted");
 for (var i = 0; i < 2000; i++) { var data = new byte[i % 256]; Random.Shared.NextBytes(data); ReadFeedback(data); }
 Console.WriteLine("PASS: compound RTCP, multiple NACK FCIs, media SSRC, padding, wrap and malformed datagram fuzz.");
+
+// MSVC / Windows SDK 10.0.26100.0, default packing. Run in both win-x64 and win-x86 processes.
+{
+    var x64 = IntPtr.Size == 8;
+    int Offset<T>(string field) => (int)Marshal.OffsetOf<T>(field);
+    Check(Marshal.SizeOf<POINT>() == 8 && Marshal.SizeOf<RECT>() == 16 && TOUCH_FEEDBACK_DEFAULT == 1, "touch ABI primitives");
+    Check(Marshal.SizeOf<POINTER_INFO>() == (x64 ? 96 : 88)
+        && Offset<POINTER_INFO>(nameof(POINTER_INFO.sourceDevice)) == 16
+        && Offset<POINTER_INFO>(nameof(POINTER_INFO.hwndTarget)) == (x64 ? 24 : 20)
+        && Offset<POINTER_INFO>(nameof(POINTER_INFO.ptPixelLocation)) == (x64 ? 32 : 24)
+        && Offset<POINTER_INFO>(nameof(POINTER_INFO.dwTime)) == (x64 ? 64 : 56)
+        && Offset<POINTER_INFO>(nameof(POINTER_INFO.PerformanceCount)) == (x64 ? 80 : 72)
+        && Offset<POINTER_INFO>(nameof(POINTER_INFO.ButtonChangeType)) == (x64 ? 88 : 80), "POINTER_INFO ABI");
+    Check(Marshal.SizeOf<POINTER_TOUCH_INFO>() == (x64 ? 144 : 136)
+        && Offset<POINTER_TOUCH_INFO>(nameof(POINTER_TOUCH_INFO.touchMask)) == (x64 ? 100 : 92)
+        && Offset<POINTER_TOUCH_INFO>(nameof(POINTER_TOUCH_INFO.rcContact)) == (x64 ? 104 : 96)
+        && Offset<POINTER_TOUCH_INFO>(nameof(POINTER_TOUCH_INFO.pressure)) == (x64 ? 140 : 132), "POINTER_TOUCH_INFO ABI");
+    var monitor = new DisplayGeometry(-1920, -100, 1920, 1080);
+    Check(monitor.ToPixels(-.1, 0) == (-1920, -100) && monitor.ToPixels(1, 2) == (-1, 979)
+        && monitor.ToPixels(.5, .5) == (-960.5, 439.5), "physical pixels include negative monitor origins and both edges");
+    Console.WriteLine($"PASS: {IntPtr.Size * 8}-bit Win32 touch ABI, alignment and monitor geometry.");
+}
+
+{
+    TouchContact[] batch = [new(0, TouchAction.Down, -1320, 80, 1024, 359, 1, 64),
+        new(7, TouchAction.Move, 123, -70, 0, 0), new(9, TouchAction.Up, 120, 10), new(4, TouchAction.Cancel, 0, 0)];
+    var wire = AgentProtocol.EncodeTouch(batch);
+    Check(AgentProtocol.Version == 1 && AgentProtocol.TouchFrame == 3 && wire.Length == 65
+        && AgentProtocol.TryDecodeTouch(wire, out var roundTrip) && batch.SequenceEqual(roundTrip), "touch wire round trip");
+    void Reject(byte[] bytes, string reason) =>
+        Check(!AgentProtocol.TryDecodeTouch(bytes, out var partial) && partial is null, "reject complete touch batch with " + reason);
+    for (var i = 0; i < wire.Length; i++) Reject(wire[..i], "truncation");
+    Reject([.. wire, 0], "trailing byte");
+    Reject([0], "zero contacts");
+    var excessive = new byte[1 + 16 * 11]; excessive[0] = 11;
+    Reject(excessive, "too many contacts");
+    foreach (var (index, value) in new (int, byte)[] { (1, 10), (2, 0), (2, 0x81), (17, 0), (18, 5), (15, 0), (16, 65) })
+    {
+        var damaged = wire.ToArray();
+        damaged[index] = value;
+        Reject(damaged, $"invalid slot, action or radius at {index}");
+    }
+    foreach (var value in new[] { float.NaN, float.NegativeInfinity, float.PositiveInfinity, float.MaxValue, .25f })
+    foreach (var index in new[] { 3, 7 })
+    {
+        var damaged = wire.ToArray();
+        BinaryPrimitives.WriteSingleLittleEndian(damaged.AsSpan(index), value);
+        Reject(damaged, "invalid pixel");
+    }
+    var badPressure = wire.ToArray();
+    BinaryPrimitives.WriteUInt16LittleEndian(badPressure.AsSpan(11), 1025);
+    Reject(badPressure, "bad pressure");
+    var badAngle = wire.ToArray();
+    BinaryPrimitives.WriteUInt16LittleEndian(badAngle.AsSpan(13), 360);
+    Reject(badAngle, "bad orientation");
+}
+
+{
+    var slots = new TouchInjector.Slots();
+    const long largeId = 8_000_000_000_000;
+    for (byte i = 0; i < 10; i++)
+        Check(slots.TryMap(largeId + i, TouchAction.Down, 20 + i, null, out var slot) && slot == i, "distinct large ID mapped");
+    Check(!slots.TryMap(largeId, TouchAction.Down, 31, null, out _)
+        && !slots.TryMap(-1, TouchAction.Down, 32, null, out _) && slots.Count == 10, "duplicate and overflow do not evict other fingers");
+    Check(slots.TryMap(largeId + 3, TouchAction.Up, 33, 23, out var oldSlot) && oldSlot == 3
+        && slots.TryMap(largeId + 3, TouchAction.Down, 34, null, out var reused) && reused == 3
+        && !slots.TryMap(largeId + 3, TouchAction.Move, 35, 23, out _)
+        && !slots.TryMap(largeId + 3, TouchAction.Move, 33, null, out _), "slot reuse rejects earlier gesture and stale sequence");
+    var cancels = slots.CancelAll();
+    Check(slots.Count == 0 && cancels.Length == 10 && cancels.All(c => c.Action == TouchAction.Cancel)
+        && !slots.TryMap(largeId, TouchAction.Move, 40, null, out _), "release invalidates all IDs");
+
+    var calls = new List<POINTER_TOUCH_INFO[]>();
+    var inits = 0;
+    var injector = new TouchInjector(_ => throw new Exception("unexpected mouse"), _ => throw new Exception("unexpected fallback"),
+        initialize: () => { inits++; return 0; }, inject: data => { calls.Add(data); return 0; });
+    uint Flags(int finger) => (uint)calls[^1][finger].pointerInfo.pointerFlags;
+    injector.ReleaseAll();
+    Check(calls.Count == 0 && inits == 0, "lazy touch initialization");
+    injector.Apply([new(0, TouchAction.Down, -120, 80)]);
+    var initial = calls.Single().Single();
+    Check(Flags(0) == 0x10006 && (uint)initial.pointerInfo.pointerType == 2 && initial.pointerInfo.pointerId == 0
+        && initial.pointerInfo.dwTime == 0 && initial.pointerInfo.PerformanceCount == 0 && (uint)initial.touchMask == 7
+        && initial.orientation == 90 && initial.pressure == 512 && initial.rcContact.left == -122
+        && initial.rcContact.bottom == 82, "DOWN flags, masks, defaults and contact area");
+    injector.Apply([new(9, TouchAction.Down, 70, 10)]);
+    Check(inits == 1 && calls[^1].Length == 2 && Flags(0) == 0x20006 && Flags(1) == 0x10006
+        && calls[^1][1].pointerInfo.pointerId == 9, "held finger included with second DOWN");
+    injector.Apply([new(9, TouchAction.Move, 75, 12)]);
+    Check(Flags(0) == 0x20006 && Flags(1) == 0x20006 && calls[^1][0].pointerInfo.ptPixelLocation.x == -120,
+        "stationary finger included with MOVE");
+    injector.Apply([]); // stationary refresh
+    Check(calls[^1].Length == 2 && Flags(0) == 0x20006 && Flags(1) == 0x20006, "long press refresh includes every finger");
+    injector.Apply([new(0, TouchAction.Up, -100, 60)]);
+    Check(Flags(0) == 0x40000 && Flags(1) == 0x20006 && calls[^1].Length == 2
+        && (uint)calls[^2][0].pointerInfo.pointerFlags == 0x20006
+        && calls[^2][0].pointerInfo.ptPixelLocation.x == -100 && calls[^1][0].pointerInfo.ptPixelLocation.x == -100,
+        "lost last move restored before UP");
+    injector.Apply([new(9, TouchAction.Cancel, 0, 0)]);
+    Check(calls[^1].Length == 1 && Flags(0) == 0x48000 && calls[^1][0].pointerInfo.ptPixelLocation.x == 75,
+        "CANCELED uses last injected position");
+    injector.Apply([new(3, TouchAction.Down, 0, 0), new(8, TouchAction.Down, 55, 55)]);
+    injector.ReleaseAll();
+    var count = calls.Count;
+    injector.ReleaseAll();
+    injector.Apply([new(3, TouchAction.Move, 55, 55)]);
+    Check(calls.Count == count && calls[^1].Length == 2 && Flags(0) == 0x48000 && Flags(1) == 0x48000
+        && !injector.NeedsRefresh, "release cancels all contacts once and ignores orphan moves");
+    injector.Apply([new(2, TouchAction.Down, 2, 7)]);
+    injector.ReleaseAll(false);
+    Check(Flags(0) == 0x40000, "explicit non-cancelled release");
+    injector.Apply(Enumerable.Range(0, 10).Select(i => new TouchContact((byte)i, TouchAction.Down, i * 10, 0)).ToArray());
+    injector.Apply([new(10, TouchAction.Down, 150, 0)]);
+    Check(inits == 1 && calls[^1].Length == 10 && calls[^1].All(c => (uint)c.pointerInfo.pointerFlags == 0x10006),
+        "one initialization across gestures and full capacity without an eleventh slot");
+    injector.ReleaseAll();
+    Check(calls[^1].Length == 10 && calls[^1].All(c => (uint)c.pointerInfo.pointerFlags == 0x48000), "release all ten slots");
+}
+
+{
+    var mouse = new List<TouchContact>();
+    var errors = new List<int>();
+    var blocked = new TouchInjector(mouse.Add, errors.Add, initialize: () => 5, inject: _ => throw new Exception("failed init"));
+    blocked.Apply([new(0, TouchAction.Down, 3, 4), new(1, TouchAction.Down, 8, 9)]);
+    blocked.Apply([new(0, TouchAction.Move, 4, 6)]);
+    blocked.Apply([new(0, TouchAction.Up, 4, 6)]);
+    blocked.Apply([new(1, TouchAction.Move, 9, 9)]);
+    blocked.ReleaseAll();
+    Check(errors.SequenceEqual([5]) && mouse.All(c => c.Slot == 0)
+        && mouse.Select(c => c.Action).SequenceEqual([TouchAction.Down, TouchAction.Move, TouchAction.Up]),
+        "access denied uses just the primary mouse button");
+    var results = new Queue<int>([21, 0, 5, 0, 87, 0]);
+    var attempts = new List<uint>();
+    var syncs = new List<int>();
+    var retry = new TouchInjector(mouse.Add, errors.Add, code => { syncs.Add(code); return true; }, () => 0,
+        data => { attempts.Add((uint)data[0].pointerInfo.pointerFlags); return results.Dequeue(); });
+    retry.Apply([new(0, TouchAction.Down, 20, 20)]);
+    retry.Apply([new(0, TouchAction.Move, 21, 22)]);
+    retry.Apply([new(0, TouchAction.Move, 23, 24)]);
+    retry.ReleaseAll();
+    Check(syncs.SequenceEqual([5, 87]) && attempts.SequenceEqual(new uint[] { 0x10006, 0x10006, 0x20006, 0x20006, 0x20006, 0x48000 })
+        && errors[^1] == 87 && mouse[^2].Action == TouchAction.Down && mouse[^1].Action == TouchAction.Cancel,
+        "timestamp retry, one desktop resync, failed MOVE cancels touch and releases mouse fallback");
+    var missing = new TouchInjector(mouse.Add, errors.Add, initialize: () => throw new EntryPointNotFoundException(),
+        inject: _ => throw new Exception("missing API must never be called"));
+    missing.Apply([new(2, TouchAction.Down, -300, 900)]);
+    missing.ReleaseAll();
+    Check(errors[^1] == 50 && mouse[^2].Action == TouchAction.Down && mouse[^1].Action == TouchAction.Cancel,
+        "missing user32 entry point falls back and releases on disconnect");
+    var switched = new List<uint>();
+    TouchInjector? switching = null;
+    switching = new TouchInjector(_ => throw new Exception("mouse replay on another desktop"),
+        _ => throw new Exception("unexpected fallback"), _ => { switching!.ReleaseAll(); return false; }, () => 0,
+        data => { switched.Add((uint)data[0].pointerInfo.pointerFlags); return switched.Count == 2 ? 5 : 0; });
+    switching.Apply([new(0, TouchAction.Down, 6, 8)]);
+    switching.Apply([new(0, TouchAction.Move, 7, 9)]);
+    switching.Apply([new(0, TouchAction.Up, 7, 9)]);
+    Check(switched.SequenceEqual(new uint[] { 0x10006, 0x20006, 0x48000 }) && !switching.NeedsRefresh,
+        "desktop change during failed move cancels and never replays input");
+    Console.WriteLine("PASS: touch wire validation, slots, complete contact frames, cancellation, retry and mouse fallback.");
+}
 
 // ---- Full control: wire format, validation, timestamp splicing and mid-session capture recovery ----
 NativeInput.INPUT MouseInput(int dx, int dy, uint data, uint flags) => new()

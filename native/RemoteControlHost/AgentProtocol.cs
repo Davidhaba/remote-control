@@ -21,6 +21,9 @@ internal static class AgentProtocol
     internal const int MaxInputEvents = 8192;
     internal const byte JsonFrame = 1;
     internal const byte InputFrame = 2;
+    // Optional v1 extension, used only after hello_ok advertises touchInjection.
+    internal const byte TouchFrame = 3;
+    private const int TouchRecordBytes = 16;
 
     // MOUSEEVENTF_* and KEYEVENTF_* bits the agent is willing to inject.
     internal const uint AllowedMouseFlags = 0xF9FF;
@@ -46,6 +49,58 @@ internal static class AgentProtocol
         result = 0;
         return value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var property)
             && property.ValueKind == JsonValueKind.Number && property.TryGetInt32(out result);
+    }
+
+    // Count followed by changed slots. Little-endian, independent of POINTER_INFO layout.
+    internal static byte[] EncodeTouch(ReadOnlySpan<TouchContact> contacts)
+    {
+        if (contacts.Length is 0 or > TouchInjector.MaxTouchContacts)
+            throw new ArgumentOutOfRangeException(nameof(contacts));
+        var buffer = new byte[1 + contacts.Length * TouchRecordBytes];
+        buffer[0] = (byte)contacts.Length;
+        var dst = buffer.AsSpan(1);
+        foreach (var contact in contacts)
+        {
+            dst[0] = contact.Slot;
+            dst[1] = (byte)contact.Action;
+            BinaryPrimitives.WriteSingleLittleEndian(dst[2..], contact.X);
+            BinaryPrimitives.WriteSingleLittleEndian(dst[6..], contact.Y);
+            BinaryPrimitives.WriteUInt16LittleEndian(dst[10..], contact.Pressure);
+            BinaryPrimitives.WriteUInt16LittleEndian(dst[12..], contact.Orientation);
+            dst[14] = contact.RadiusX;
+            dst[15] = contact.RadiusY;
+            dst = dst[TouchRecordBytes..];
+        }
+        return buffer;
+    }
+
+    internal static bool TryDecodeTouch(ReadOnlySpan<byte> payload, [NotNullWhen(true)] out TouchContact[]? contacts)
+    {
+        contacts = null;
+        if (payload.IsEmpty || payload[0] is 0 or > TouchInjector.MaxTouchContacts
+            || payload.Length != 1 + payload[0] * TouchRecordBytes) return false;
+        var result = new TouchContact[payload[0]];
+        var src = payload[1..];
+        var used = 0;
+        // Stay within exact binary32 integer precision and leave room for the contact rectangle.
+        static bool Pixel(float value) => float.IsFinite(value) && Math.Abs(value) <= 16_777_215 && MathF.Truncate(value) == value;
+        for (var i = 0; i < result.Length; i++, src = src[TouchRecordBytes..])
+        {
+            var slot = src[0];
+            var action = (TouchAction)src[1];
+            var x = BinaryPrimitives.ReadSingleLittleEndian(src[2..]);
+            var y = BinaryPrimitives.ReadSingleLittleEndian(src[6..]);
+            var pressure = BinaryPrimitives.ReadUInt16LittleEndian(src[10..]);
+            var orientation = BinaryPrimitives.ReadUInt16LittleEndian(src[12..]);
+            if (slot >= TouchInjector.MaxTouchContacts || (used & (1 << slot)) != 0
+                || action is not (TouchAction.Down or TouchAction.Move or TouchAction.Up or TouchAction.Cancel)
+                || !Pixel(x) || !Pixel(y) || pressure > 1024 || orientation >= 360
+                || src[14] is 0 or > TouchContact.MaxRadius || src[15] is 0 or > TouchContact.MaxRadius) return false;
+            used |= 1 << slot;
+            result[i] = new(slot, action, (int)x, (int)y, pressure, orientation, src[14], src[15]);
+        }
+        contacts = result;
+        return true;
     }
 
     /// <summary>Packs SendInput records into the compact, architecture-independent wire format.</summary>

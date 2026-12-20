@@ -21,6 +21,24 @@
         };
     }
 
+    function touchContact(rect, touch, width, height) {
+        if (!rect.width || !rect.height || !Number.isSafeInteger(touch.identifier)
+            || !finite(touch.clientX) || !finite(touch.clientY)) return null;
+        const point = remotePoint(rect, touch.clientX, touch.clientY, width, height);
+        const contact = {
+            pointerId: touch.identifier,
+            x: point.screenX / Math.max(1, width - 1),
+            y: point.screenY / Math.max(1, height - 1),
+            normalized: true,
+        };
+        // Browsers report the ellipse in CSS pixels. Use the same transformed video box as the center.
+        if (finite(touch.radiusX) && touch.radiusX > 0) contact.radiusX = touch.radiusX * width / rect.width;
+        if (finite(touch.radiusY) && touch.radiusY > 0) contact.radiusY = touch.radiusY * height / rect.height;
+        if (finite(touch.rotationAngle)) contact.rotationAngle = touch.rotationAngle;
+        if (finite(touch.force)) contact.force = clamp(touch.force, 0, 1);
+        return contact;
+    }
+
     function centeredViewportOffset(media, normalizedX, normalizedY, zoom) {
         return {
             x: media.areaWidth / 2 - (media.left + normalizedX * media.width) * zoom,
@@ -100,6 +118,7 @@
             try { channel.send(JSON.stringify({ ...move.command, seq: ++sequence })); } catch (_) { /* Next move supersedes this one. */ }
         }
         return {
+            get sequence() { return sequence; },
             send(command) {
                 pending = { command, at: now() };
                 if (scheduled === null) scheduled = schedule(flush);
@@ -119,6 +138,7 @@
     const api = {
         videoContentRect,
         remotePoint,
+        touchContact,
         centeredViewportOffset,
         classifyTwoFingerMode,
         touchScrollClicks,

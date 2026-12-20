@@ -944,7 +944,7 @@ let latestHostInfo = null;
 const pendingPings = new Map();
 const pressedKeys = new Set();
 const pressedButtons = new Set();
-const pointerSender = RemoteCore.createPointerSender(() => pointerChannel, () => performance.now(), requestAnimationFrame, cancelAnimationFrame);
+let pointerSender = RemoteCore.createPointerSender(() => pointerChannel, () => performance.now(), requestAnimationFrame, cancelAnimationFrame);
 let webrtcPeer = null;
 let webrtcChannel = null;
 let webrtcReady = false;
@@ -957,8 +957,6 @@ let cursorImageGeneration = 0;
 let lastMouseX = 0, lastMouseY = 0;
 let mouseSetupDone = false;
 const TAP_MAX_MS = 250;
-const TAP_MOVE_THRESHOLD = 10;
-const TOUCHPAD_DRAG_THRESHOLD = 4;
 const TOUCHPAD_SENSITIVITY = 1.6;
 
 let noticeTimer = null;
@@ -1020,6 +1018,8 @@ let connectAttemptId = 0;
 let hostDataSendingEnabled = true;
 let clientDataSendingEnabled = true;
 let touchInputMode = 'touchpad';
+let directTouch = null;
+let usingPhysicalMouse = false;
 let touchGesture = null;
 let touchpadHold = null;
 let screenZoom = 1;
@@ -1605,8 +1605,38 @@ function getStoredTouchInputMode() {
     }
 }
 
+function finishDirectTouch(canceled, touch) {
+    if (!directTouch) return;
+    const contact = directTouch;
+    directTouch = null;
+    ignoreMouseUntil = Date.now() + 500;
+    if (!canceled && touch && touch.identifier === contact.pointerId) {
+        const end = RemoteCore.touchContact(getVideoContentRect(), touch, screenWidth, screenHeight);
+        if (end) Object.assign(contact, end);
+    }
+    sendCommand({ type: canceled ? 'touch_cancel' : 'touch_up', ...contact }, { allowWhenDisabled: true });
+}
+
+function releaseTouchpadHold(sendClick) {
+    if (!touchpadHold) return;
+    if (touchpadHold.timer) clearTimeout(touchpadHold.timer);
+    touchpadHold = null;
+    const position = { button: 'left', x: lastMouseX / screenWidth, y: lastMouseY / screenHeight, normalized: true };
+    sendCommand({ type: 'mouse_up', ...position });
+    if (sendClick) sendCommand({ type: 'mouse_click', ...position });
+}
+
 function setTouchInputMode(mode) {
-    touchInputMode = mode === 'touchpad' ? 'touchpad' : 'touch';
+    const next = mode === 'touchpad' ? 'touchpad' : 'touch';
+    if (next !== touchInputMode) {
+        finishDirectTouch(true);
+        releaseTouchpadHold(false);
+        touchGesture = null;
+        pinchGesture = null;
+        usingPhysicalMouse = false;
+        touchInputMode = next;
+        updateCursorDisplay();
+    }
     try {
         localStorage.setItem('remoteControl.touchInputMode', touchInputMode);
     } catch (error) {
@@ -1620,7 +1650,7 @@ function setTouchInputMode(mode) {
     if (description) {
         description.textContent = touchInputMode === 'touchpad'
             ? 'Touchpad selected. Swipe anywhere to move the remote cursor.'
-            : 'Direct touch selected. Tap or hold exactly where you want to interact.';
+            : 'Direct touch selected. Use one finger for Windows touch. A second finger cancels the touch and starts zoom or scroll.';
     }
 }
 
@@ -1923,12 +1953,16 @@ socket.on('session_ended', async (data) => {
 
 function updateCursorDisplay() {
     if (!isConnected) return;
+    const circle = document.getElementById('remoteCursorCircle');
+    if (touchInputMode === 'touch' && isMobileTouchSession() && !usingPhysicalMouse) {
+        circle.style.display = 'none';
+        return;
+    }
     const rect = getVideoContentRect();
     if (!rect.width || !rect.height) return;
     const content = document.getElementById('screenContent').getBoundingClientRect();
     const x = (rect.left + lastMouseX * rect.width / screenWidth - content.left) / screenZoom;
     const y = (rect.top + lastMouseY * rect.height / screenHeight - content.top) / screenZoom;
-    const circle = document.getElementById('remoteCursorCircle');
     if (nativeCursor) {
         const scaleX = rect.width / screenWidth / screenZoom;
         const scaleY = rect.height / screenHeight / screenZoom;
@@ -2023,7 +2057,7 @@ function setupMouseEvents() {
     });
 
     remoteVideo.addEventListener('mousemove', (e) => {
-        if (!isConnected || Date.now() < ignoreMouseUntil) {
+        if (!isConnected || directTouch || Date.now() < ignoreMouseUntil) {
             remoteVideo.classList.remove('control-cursor');
             return;
         }
@@ -2034,6 +2068,7 @@ function setupMouseEvents() {
             && isInsideVideo(e.clientX, e.clientY);
         remoteVideo.classList.toggle('control-cursor', controlsRemoteContent);
         if (!controlsRemoteContent) return;
+        usingPhysicalMouse = true;
         const coords = coordsFromClient(e.clientX, e.clientY);
         lastMouseX = coords.screenX;
         lastMouseY = coords.screenY;
@@ -2044,7 +2079,7 @@ function setupMouseEvents() {
     });
 
     remoteVideo.addEventListener('mousedown', (e) => {
-        if (!isConnected || Date.now() < ignoreMouseUntil) return;
+        if (!isConnected || directTouch || Date.now() < ignoreMouseUntil) return;
         remoteVideo.focus({ preventScroll: true });
         if (remoteVideo.paused) remoteVideo.play().catch(() => {});
         e.preventDefault();
@@ -2055,6 +2090,7 @@ function setupMouseEvents() {
             && isInsideVideo(e.clientX, e.clientY);
         remoteVideo.classList.toggle('control-cursor', controlsRemoteContent);
         if (!controlsRemoteContent) return;
+        usingPhysicalMouse = true;
         const coords = coordsFromClient(e.clientX, e.clientY);
         lastMouseX = coords.screenX;
         lastMouseY = coords.screenY;
@@ -2207,31 +2243,13 @@ function setupMouseEvents() {
         updateCursorDisplay();
         if (touchInputMode === 'touchpad') ensureCursorVisible();
     };
-    const releaseTouchpadHold = (sendClick) => {
-        if (!touchpadHold) return;
-        if (touchpadHold.timer) clearTimeout(touchpadHold.timer);
-        const hold = touchpadHold;
-        touchpadHold = null;
-        sendCommand({ type: 'mouse_up', button: 'left', x: lastMouseX / screenWidth, y: lastMouseY / screenHeight, normalized: true });
-        if (sendClick) {
-            sendCommand({ type: 'mouse_click', button: 'left', x: lastMouseX / screenWidth, y: lastMouseY / screenHeight, normalized: true });
-        }
-    };
-    const finishTouchGesture = (event) => {
+    const finishTouchpadGesture = (event) => {
         if (!isMobileTouchSession() || !touchGesture) return;
-        event?.preventDefault();
+        event.preventDefault();
         const gesture = touchGesture;
         touchGesture = null;
-        if (gesture.button === 'right' && event?.touches?.length) {
-            touchGesture = gesture;
-            return;
-        }
-        if (gesture.buttonDown) {
-            if (gesture.touchpadSecondTap && !gesture.moved) {
-                releaseTouchpadHold(true);
-                return;
-            }
-            sendCommand({ type: 'mouse_up', button: gesture.button, x: lastMouseX / screenWidth, y: lastMouseY / screenHeight, normalized: true });
+        if (touchpadHold) {
+            releaseTouchpadHold(!gesture.moved);
             return;
         }
         if (touchInputMode !== 'touchpad' || gesture.moved) return;
@@ -2240,21 +2258,19 @@ function setupMouseEvents() {
         const holdX = lastMouseX;
         const holdY = lastMouseY;
         sendCommand({ type: 'mouse_down', button: 'left', x: holdX / screenWidth, y: holdY / screenHeight, normalized: true });
-        touchpadHold = {
-            x: holdX,
-            y: holdY,
-            timer: setTimeout(() => releaseTouchpadHold(false), 250)
-        };
+        touchpadHold = { timer: setTimeout(() => releaseTouchpadHold(false), 250) };
     };
 
     if (screenArea) screenArea.addEventListener('touchstart', (event) => {
         if (!isConnected || !isMobileTouchSession() || event.touches.length < 1) return;
         event.preventDefault();
+        ignoreMouseUntil = Date.now() + 500;
+        usingPhysicalMouse = false;
+        updateCursorDisplay();
         if (event.touches.length >= 2) {
+            // A second finger hands the gesture to the existing pinch/scroll recognizer.
+            finishDirectTouch(true);
             if (touchpadHold) releaseTouchpadHold(false);
-            if (touchGesture?.buttonDown) {
-                sendCommand({ type: 'mouse_up', button: touchGesture.button, x: lastMouseX / screenWidth, y: lastMouseY / screenHeight, normalized: true });
-            }
             touchGesture = null;
             pinchGesture = {
                 startDistance: Math.max(1, pinchDistance(event.touches)),
@@ -2274,87 +2290,72 @@ function setupMouseEvents() {
         }
         if (pinchGesture) return;
         const touch = event.touches[0];
-        const touchpad = touchInputMode === 'touchpad';
-        cachedRect = getVideoContentRect();
-        cachedRect.right = cachedRect.left + cachedRect.width;
-        cachedRect.bottom = cachedRect.top + cachedRect.height;
-        if (!touchpad && !isInsideVideo(touch.clientX, touch.clientY)) return;
-        const coords = touchpad
-            ? { screenX: touch.clientX, screenY: touch.clientY }
-            : coordsFromClient(touch.clientX, touch.clientY);
-        let button = 'left';
-        let buttonDown = false;
-        const isSecondTouchpadTap = touchpad && touchpadHold;
-        if (isSecondTouchpadTap) {
+        if (touchInputMode === 'touch') {
+            cachedRect = getVideoContentRect();
+            if (directTouch || !isInsideVideo(touch.clientX, touch.clientY)) return;
+            const contact = RemoteCore.touchContact(cachedRect, touch, screenWidth, screenHeight);
+            if (contact && sendCommand({ type: 'touch_down', ...contact })) {
+                directTouch = { ...contact, downSeq: pointerSender.sequence };
+                lastMouseX = contact.x * (screenWidth - 1);
+                lastMouseY = contact.y * (screenHeight - 1);
+            }
+            return;
+        }
+        if (touchpadHold) {
             if (touchpadHold.timer) clearTimeout(touchpadHold.timer);
             touchpadHold.timer = null;
-            buttonDown = true;
-        } else if (event.touches.length >= 2) {
-            sendCommand({ type: 'mouse_down', button: 'right', x: lastMouseX / screenWidth, y: lastMouseY / screenHeight, normalized: true });
-            button = 'right';
-            buttonDown = true;
         }
-        if (isSecondTouchpadTap) {
-            touchGesture = { startX: coords.screenX, startY: coords.screenY, lastX: coords.screenX, lastY: coords.screenY, startedAt: performance.now(), moved: false, buttonDown: true, touchpadSecondTap: true, button: 'left' };
-        } else {
-            touchGesture = { startX: coords.screenX, startY: coords.screenY, lastX: coords.screenX, lastY: coords.screenY, startedAt: performance.now(), moved: false, buttonDown, touchpadSecondTap: false, button };
-        }
-        ignoreMouseUntil = Date.now() + 500;
-        if (!touchpad) {
-            lastMouseX = coords.screenX;
-            lastMouseY = coords.screenY;
-            updateCursorDisplay();
-            sendCommand({ type: 'mouse_move', x: coords.screenX / screenWidth, y: coords.screenY / screenHeight, normalized: true });
-            sendCommand({ type: 'mouse_down', button: 'left', x: coords.screenX / screenWidth, y: coords.screenY / screenHeight, normalized: true });
-            touchGesture.buttonDown = true;
-        }
+        touchGesture = { lastX: touch.clientX, lastY: touch.clientY, startedAt: performance.now(), moved: false };
     }, { passive: false });
 
     if (screenArea) screenArea.addEventListener('touchmove', (event) => {
         if (!isConnected || !isMobileTouchSession() || event.touches.length < 1) return;
         event.preventDefault();
+        ignoreMouseUntil = Date.now() + 500;
         if (pinchGesture) {
             updateMultiTouchGesture(event);
             return;
         }
-        if (!touchGesture) return;
         const touch = event.touches[0];
-        const point = touchInputMode === 'touchpad' ? { screenX: touch.clientX, screenY: touch.clientY } : coordsFromClient(touch.clientX, touch.clientY);
-        const deltaX = point.screenX - touchGesture.lastX;
-        const deltaY = point.screenY - touchGesture.lastY;
-        const moveDistance = Math.hypot(deltaX, deltaY);
-        const moveThreshold = touchInputMode === 'touchpad' ? TOUCHPAD_DRAG_THRESHOLD : TAP_MOVE_THRESHOLD;
-        touchGesture.pendingX = (touchGesture.pendingX || 0) + deltaX;
-        touchGesture.pendingY = (touchGesture.pendingY || 0) + deltaY;
-        touchGesture.moved = touchGesture.moved || moveDistance > moveThreshold;
-        touchGesture.lastX = point.screenX;
-        touchGesture.lastY = point.screenY;
-        if (touchInputMode === 'touchpad') {
-            const areaRect = screenArea.getBoundingClientRect();
-            const remoteDiagonal = Math.hypot(screenWidth, screenHeight);
-            const touchDiagonal = Math.max(1, Math.hypot(areaRect.width, areaRect.height));
-            const scale = RemoteCore.touchpadPointerScale(
-                remoteDiagonal, touchDiagonal, screenZoom, TOUCHPAD_SENSITIVITY);
-            const dragDistance = Math.hypot(touchGesture.pendingX, touchGesture.pendingY);
-            if (!touchGesture.moved && dragDistance > 0) {
-                touchGesture.moved = true;
+        if (touchInputMode === 'touch') {
+            if (!directTouch || touch.identifier !== directTouch.pointerId || event.touches.length !== 1) {
+                finishDirectTouch(true);
+                return;
             }
-            if (touchGesture.moved) {
-                lastMouseX = Math.max(0, Math.min(screenWidth - 1, lastMouseX + touchGesture.pendingX * scale));
-                lastMouseY = Math.max(0, Math.min(screenHeight - 1, lastMouseY + touchGesture.pendingY * scale));
-                touchGesture.pendingX = 0;
-                touchGesture.pendingY = 0;
-            }
-        } else {
-            lastMouseX = point.screenX;
-            lastMouseY = point.screenY;
+            const contact = RemoteCore.touchContact(getVideoContentRect(), touch, screenWidth, screenHeight);
+            if (!contact) return;
+            directTouch = { ...contact, downSeq: directTouch.downSeq };
+            lastMouseX = contact.x * (screenWidth - 1);
+            lastMouseY = contact.y * (screenHeight - 1);
+            sendCommand({ type: 'touch_move', ...directTouch });
+            return;
         }
+        if (!touchGesture) return;
+        const deltaX = touch.clientX - touchGesture.lastX;
+        const deltaY = touch.clientY - touchGesture.lastY;
+        if (deltaX || deltaY) touchGesture.moved = true;
+        touchGesture.lastX = touch.clientX;
+        touchGesture.lastY = touch.clientY;
+        const areaRect = screenArea.getBoundingClientRect();
+        const remoteDiagonal = Math.hypot(screenWidth, screenHeight);
+        const touchDiagonal = Math.max(1, Math.hypot(areaRect.width, areaRect.height));
+        const scale = RemoteCore.touchpadPointerScale(
+            remoteDiagonal, touchDiagonal, screenZoom, TOUCHPAD_SENSITIVITY);
+        lastMouseX = Math.max(0, Math.min(screenWidth - 1, lastMouseX + deltaX * scale));
+        lastMouseY = Math.max(0, Math.min(screenHeight - 1, lastMouseY + deltaY * scale));
         sendCommand({ type: 'mouse_move', x: lastMouseX / screenWidth, y: lastMouseY / screenHeight, normalized: true });
         updateCursorDisplay();
-        if (touchInputMode === 'touchpad') ensureCursorVisible();
+        ensureCursorVisible();
     }, { passive: false });
 
     if (screenArea) screenArea.addEventListener('touchend', (event) => {
+        ignoreMouseUntil = Date.now() + 500;
+        if (directTouch) {
+            event.preventDefault();
+            const end = Array.from(event.changedTouches || []).find(t => t.identifier === directTouch.pointerId);
+            if (end || !event.touches.length) finishDirectTouch(false, end);
+            return;
+        }
         if (pinchGesture) {
             event.preventDefault();
             if (event.touches.length === 0) {
@@ -2374,22 +2375,23 @@ function setupMouseEvents() {
             }
             return;
         }
-        finishTouchGesture(event);
+        finishTouchpadGesture(event);
     }, { passive: false });
     if (screenArea) screenArea.addEventListener('touchcancel', (event) => {
+        ignoreMouseUntil = Date.now() + 500;
+        if (directTouch) {
+            event.preventDefault();
+            finishDirectTouch(true);
+            return;
+        }
         if (pinchGesture) {
             event.preventDefault();
             pinchGesture = null;
             return;
         }
-        finishTouchGesture(event);
+        touchGesture = null;
+        releaseTouchpadHold(false);
     }, { passive: false });
-    document.addEventListener('visibilitychange', () => {
-        if (document.hidden && touchGesture) finishTouchGesture(null);
-    });
-    window.addEventListener('pagehide', () => {
-        if (touchGesture) finishTouchGesture(null);
-    });
 }
 
 function setupKeyboardInput() {
@@ -2559,6 +2561,7 @@ function releaseVirtualKeyboardModifiers() {
 }
 
 function releaseAllInputs() {
+    finishDirectTouch(true);
     pointerSender.clear();
     pressedKeys.clear();
     pressedButtons.clear();
@@ -2571,7 +2574,7 @@ function releaseAllInputs() {
     if (channel?.readyState === 'open') {
         try {
             if (channel.bufferedAmount > 65536) { webrtcPeer?.close(); return; }
-            channel.send(JSON.stringify({ type: 'release_all' }));
+            channel.send(JSON.stringify({ type: 'release_all', seq: pointerSender.watermark() }));
         } catch (_) { webrtcPeer?.close(); }
     }
 }
@@ -2596,6 +2599,7 @@ function updateTransmissionToggle(id, label, enabled) {
 }
 
 function toggleHostDataSending() {
+    if (hostDataSendingEnabled) finishDirectTouch(true);
     hostDataSendingEnabled = !hostDataSendingEnabled;
     updateTransmissionToggle('hostDataToggle', 'Host data', hostDataSendingEnabled);
     sendCommand({ type: 'set_host_data_sending', enabled: hostDataSendingEnabled }, { allowWhenDisabled: true });
@@ -2617,10 +2621,11 @@ function toggleAudio() {
 function sendCommand(cmd, options = {}) {
     if (!clientDataSendingEnabled && !options.allowWhenDisabled) return false;
     if (!webrtcReady) return false;
-    if (cmd.type === 'mouse_move') return pointerSender.send(cmd);
+    if (cmd.type === 'mouse_move' || cmd.type === 'touch_move') return pointerSender.send(cmd);
     const channel = webrtcChannel;
     if (!channel || channel.readyState !== 'open') return false;
-    if (['mouse_down', 'mouse_up', 'mouse_click'].includes(cmd.type)) cmd = { ...cmd, seq: pointerSender.watermark() };
+    if (['mouse_down', 'mouse_up', 'mouse_click', 'touch_down', 'touch_up', 'touch_cancel', 'touch_release'].includes(cmd.type))
+        cmd = { ...cmd, seq: pointerSender.watermark() };
     const message = JSON.stringify(cmd);
     if (message.length > 16384) {
         showNotice('Send text in smaller chunks (up to 16 KB).', 'error');

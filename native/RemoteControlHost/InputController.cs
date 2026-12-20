@@ -12,9 +12,17 @@ public sealed class InputController : IDisposable
     private readonly HashSet<string> buttons = [];
     private readonly bool dryRun;
     private readonly FullControlClient? fullControl;
+    private enum TouchRoute { Local, Agent, LegacyMouse }
+    private TouchRoute touchRoute;
+    private readonly TouchInjector.Slots touchSlots = new();
+    private readonly TouchInjector localTouch;
+    private readonly Timer touchRefresh;
+    private int touchNotice;
+    private long lastTouchBoundary = -1;
     private long lastPointer = -1;
     private long lastActivity = Environment.TickCount64;
     private bool swallowedDelete;
+    private bool disposed;
     private readonly Timer watchdog;
     private readonly DisplayGeometry display;
     public int Width => display.Width;
@@ -31,17 +39,37 @@ public sealed class InputController : IDisposable
     internal InputController(bool dryRun, int outputIndex, FullControlClient? fullControl)
     {
         this.dryRun = dryRun;
-        this.fullControl = fullControl;
+        this.fullControl = dryRun ? null : fullControl;
         display = DisplayGeometry.Read(outputIndex);
-        watchdog = new Timer(_ => { lock (gate) { if (Environment.TickCount64 - lastActivity > 3000) ReleaseAll(); } }, null, 1000, 1000);
+        localTouch = new TouchInjector(TouchMouse, error =>
+        {
+            HostLog.Error($"Local touch injection failed (error {error}).");
+            OnTouchFallback();
+        });
+        if (this.fullControl is not null) this.fullControl.TouchFallback += OnTouchFallback;
+        touchRefresh = new Timer(_ => { lock (gate) localTouch.Refresh(); });
+        watchdog = new Timer(_ =>
+        {
+            lock (gate)
+                if (Environment.TickCount64 - lastActivity > 3000 && (keys.Count + buttons.Count + touchSlots.Count > 0))
+                    ReleaseAll();
+        }, null, 1000, 1000);
     }
 
     public void Handle(JsonElement command, bool pointerChannel)
     {
         lock (gate)
         {
+            if (disposed) return;
             var type = command.Text("type");
-            if (pointerChannel && type != "mouse_move") return;
+            if (pointerChannel && type is not ("mouse_move" or "touch_move")) return;
+            if (type is "touch_down" or "touch_move" or "touch_up" or "touch_cancel" or "touch_release")
+            {
+                if (!HandleTouch(command, type)) return;
+                lastActivity = Environment.TickCount64;
+                AcceptedCommands++;
+                return;
+            }
             lastActivity = Environment.TickCount64;
             if (type == "mouse_move")
             {
@@ -81,23 +109,106 @@ public sealed class InputController : IDisposable
                 }
                 Inject(events.ToArray());
             }
-            else if (type == "release_all") ReleaseAll();
+            else if (type == "release_all")
+            {
+                lastPointer = Math.Max(lastPointer, (long)command.Number("seq", lastPointer));
+                ReleaseAll();
+            }
             else return;
             AcceptedCommands++;
         }
     }
 
     public void Heartbeat() { lock (gate) lastActivity = Environment.TickCount64; }
+
+    private bool HandleTouch(JsonElement c, string type)
+    {
+        static bool Integer(JsonElement c, string name, out long value)
+        {
+            value = 0;
+            return c.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.Number && item.TryGetInt64(out value);
+        }
+        static byte Radius(double value) => (byte)(value > 0 ? Math.Clamp(Math.Round(value), 1, TouchContact.MaxRadius) : 2);
+
+        // The two SCTP streams may overtake each other. A newer move never suppresses a reliable UP.
+        if (!Integer(c, "seq", out var seq) || seq < 0 || seq <= lastTouchBoundary
+            || (type == "touch_move" && seq <= lastPointer)) return false;
+        var starting = touchSlots.Count == 0;
+        TouchContact[] changes;
+        if (type == "touch_release") changes = touchSlots.CancelAll();
+        else
+        {
+            if (!Integer(c, "pointerId", out var id)) return false;
+            var action = type switch
+            {
+                "touch_down" => TouchAction.Down, "touch_move" => TouchAction.Move,
+                "touch_up" => TouchAction.Up, _ => TouchAction.Cancel,
+            };
+            var x = c.Number("x", double.NaN);
+            var y = c.Number("y", double.NaN);
+            if (action == TouchAction.Cancel) x = y = 0;
+            if (!double.IsFinite(x) || !double.IsFinite(y)) return false;
+            long? start = Integer(c, "downSeq", out var downSeq) ? downSeq : null;
+            if (!touchSlots.TryMap(id, action, seq, start, out var slot)) return false;
+            var pixel = display.ToPixels(x, y);
+            var force = c.Number("force", .5);
+            var pressure = (ushort)Math.Round(Math.Clamp(force, 0, 1) * 1024);
+            var orientation = (ushort)Math.Clamp(Math.Round(c.Number("rotationAngle", 90)), 0, 359);
+            changes = [new(slot, action, (int)Math.Round(pixel.X), (int)Math.Round(pixel.Y), pressure, orientation,
+                Radius(c.Number("radiusX")), Radius(c.Number("radiusY")))];
+        }
+        lastPointer = Math.Max(lastPointer, seq);
+        if (type != "touch_move") lastTouchBoundary = seq;
+        if (dryRun || changes.Length == 0) return true;
+
+        // Keep the entire gesture on one injector, even if the service connects halfway through it.
+        if (starting)
+        {
+            touchRoute = fullControl is not { IsActive: true } ? TouchRoute.Local
+                : fullControl.TouchAvailable ? TouchRoute.Agent : TouchRoute.LegacyMouse;
+            if (touchRoute == TouchRoute.LegacyMouse) NotifyTouch("Update Full Control to enable Windows touch. Using the left mouse button.");
+        }
+        if (touchRoute == TouchRoute.Agent)
+        {
+            if (!fullControl!.TrySendTouch(changes)) ReleaseAll();
+        }
+        else
+        {
+            localTouch.Apply(changes, mouseOnly: touchRoute == TouchRoute.LegacyMouse);
+            if (starting && localTouch.NeedsRefresh)
+                touchRefresh.Change(TouchInjector.RefreshMs, TouchInjector.RefreshMs);
+            if (!localTouch.NeedsRefresh) touchRefresh.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+        return true;
+    }
+
+    private void OnTouchFallback() =>
+        NotifyTouch("Windows touch is unavailable on this desktop. Using the left mouse button for Direct touch.");
+
+    private void NotifyTouch(string message)
+    {
+        if (Interlocked.Exchange(ref touchNotice, 1) == 0) Notice?.Invoke(message);
+    }
+
+    private void TouchMouse(TouchContact contact)
+    {
+        var input = contact.AsMouse();
+        if (touchRoute == TouchRoute.LegacyMouse)
+        {
+            fullControl?.TrySendInput([input], reliable: contact.Action != TouchAction.Move);
+            return;
+        }
+        if (SendInput(1, [input], InputSize) != 1)
+            HostLog.Error($"Windows blocked touch mouse emulation (error {Marshal.GetLastWin32Error()}).");
+    }
+
     private void Move(JsonElement c)
     {
         if (!c.TryGetProperty("x", out _) || !c.TryGetProperty("y", out _)) return;
         var x = c.Number("x"); var y = c.Number("y");
         if (!c.Bool("normalized", true)) { x /= Math.Max(1, Width - 1); y /= Math.Max(1, Height - 1); }
-        var pixelX = display.X + Math.Clamp(x, 0, 1) * (Width - 1);
-        var pixelY = display.Y + Math.Clamp(y, 0, 1) * (Height - 1);
-        Inject(new INPUT { type = 0, data = new InputUnion { mouse = new MOUSEINPUT {
-            dx = (int)Math.Round((pixelX - GetSystemMetrics(76)) * 65535 / Math.Max(1, GetSystemMetrics(78) - 1)),
-            dy = (int)Math.Round((pixelY - GetSystemMetrics(77)) * 65535 / Math.Max(1, GetSystemMetrics(79) - 1)), flags = 0xc001 } } });
+        var pixel = display.ToPixels(x, y);
+        Inject(AbsoluteMouse(pixel.X, pixel.Y));
     }
     private void Button(string button, bool down)
     {
@@ -185,14 +296,28 @@ public sealed class InputController : IDisposable
     {
         lock (gate)
         {
-            var anyHeld = keys.Count != 0 || buttons.Count != 0;
+            if (disposed) return;
+            touchRefresh.Change(Timeout.Infinite, Timeout.Infinite);
+            touchSlots.CancelAll();
+            localTouch.ReleaseAll(canceled: true);
             foreach (var key in keys.ToArray()) { try { Key(key, false); } catch { keys.Remove(key); } }
             foreach (var button in buttons.ToArray()) { try { Button(button, false); } catch { buttons.Remove(button); } }
             // The agent tracks its own pressed state; ask it to release anything the host lost track of.
-            if (anyHeld) fullControl?.ReleaseAllInput();
+            fullControl?.ReleaseAllInput();
         }
     }
-    public void Dispose() { watchdog.Dispose(); ReleaseAll(); }
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            if (fullControl is not null) fullControl.TouchFallback -= OnTouchFallback;
+            watchdog.Dispose();
+            ReleaseAll();
+            touchRefresh.Dispose();
+            disposed = true;
+        }
+    }
 
     private static string Alias(string key) => key.ToLowerInvariant() switch {
         "enter" or "return" => "Enter", "ctrl" => "ControlLeft", "alt" => "AltLeft", "shift" => "ShiftLeft",
@@ -220,6 +345,5 @@ public sealed class InputController : IDisposable
         ["Home"]=0x147,["ArrowUp"]=0x148,["PageUp"]=0x149,["ArrowLeft"]=0x14b,["ArrowRight"]=0x14d,
         ["End"]=0x14f,["ArrowDown"]=0x150,["PageDown"]=0x151,["Insert"]=0x152,["Delete"]=0x153,["MetaLeft"]=0x15b,["MetaRight"]=0x15c,["ContextMenu"]=0x15d };
 
-    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] internal static extern bool SetProcessDpiAwarenessContext(nint context);
 }

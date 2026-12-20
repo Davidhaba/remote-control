@@ -168,7 +168,11 @@ public sealed class RemoteSession : IAsyncDisposable
                 using var json = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 8 });
                 var cmd = json.RootElement;
                 if (cmd.ValueKind != JsonValueKind.Object) return;
-                if (channel.label == "pointer") { input.Handle(cmd, true); return; }
+                if (channel.label == "pointer")
+                {
+                    if (cmd.Text("type") is "mouse_move" or "touch_move") input.Handle(cmd, pointerChannel: true);
+                    return;
+                }
                 HandleControl(cmd);
             }
             catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
@@ -212,7 +216,7 @@ public sealed class RemoteSession : IAsyncDisposable
                 changes.Writer.TryWrite(true); break;
             case "send_sas": input.SendSecureAttention(); break;
             case "receiver_report": Adapt(cmd); break;
-            default: input.Handle(cmd, false); break;
+            default: input.Handle(cmd, pointerChannel: false); break;
         }
     }
 

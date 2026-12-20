@@ -4,6 +4,9 @@ namespace RemoteControlHost;
 
 public sealed record DisplayGeometry(int X, int Y, int Width, int Height)
 {
+    internal (double X, double Y) ToPixels(double x, double y) =>
+        (X + Math.Clamp(x, 0, 1) * (Width - 1), Y + Math.Clamp(y, 0, 1) * (Height - 1));
+
     // FFmpeg ddagrab enumerates outputs of the default DXGI adapter. Use that
     // same output rectangle for SendInput, including negative desktop origins.
     public static DisplayGeometry Read(int outputIndex = 0)

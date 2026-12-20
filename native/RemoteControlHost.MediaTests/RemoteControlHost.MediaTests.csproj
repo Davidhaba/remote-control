@@ -11,6 +11,7 @@
     <Compile Include="../RemoteControlHost/CaptureProcess.cs" Link="CaptureProcess.cs" />
     <Compile Include="../RemoteControlHost/InteractiveDesktop.cs" Link="InteractiveDesktop.cs" />
     <Compile Include="../RemoteControlHost/NativeInput.cs" Link="NativeInput.cs" />
+    <Compile Include="../RemoteControlHost/TouchInjector.cs" Link="TouchInjector.cs" />
     <Compile Include="../RemoteControlHost/AgentProtocol.cs" Link="AgentProtocol.cs" />
     <Compile Include="../RemoteControlHost/ServiceConfiguration.cs" Link="ServiceConfiguration.cs" />
     <Compile Include="../RemoteControlHost/Elevation.cs" Link="Elevation.cs" />
