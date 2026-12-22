@@ -125,9 +125,10 @@ internal sealed class HostInvitationForm : Form
         invitations.BackColor = Surface;
         invitations.ForeColor = Foreground;
         invitations.Font = Font;
-        invitations.Columns.Add("Created", 145);
-        invitations.Columns.Add("Expires", 145);
-        invitations.Columns.Add("Access", 105);
+        invitations.Columns.Add("Name", 170);
+        invitations.Columns.Add("Created", 130);
+        invitations.Columns.Add("Expires", 130);
+        invitations.Columns.Add("Access", 100);
         invitations.Columns.Add("Approval", 105);
         invitations.Columns.Add("Status", 300);
         invitations.SelectedIndexChanged += (_, _) => ShowSelectedInvitation();
@@ -227,11 +228,11 @@ internal sealed class HostInvitationForm : Form
 
     private void ResizeInvitationColumns()
     {
-        if (invitations.Columns.Count < 5) return;
+        if (invitations.Columns.Count < 6) return;
         var fixedWidth = 0;
-        for (var index = 0; index < 4; index++)
+        for (var index = 0; index < 5; index++)
             fixedWidth += invitations.Columns[index].Width;
-        invitations.Columns[4].Width = Math.Max(180, invitations.ClientSize.Width - fixedWidth - 4);
+        invitations.Columns[5].Width = Math.Max(180, invitations.ClientSize.Width - fixedWidth - 4);
     }
 
     private async void LoadAsync(object? sender, EventArgs e)
@@ -239,6 +240,7 @@ internal sealed class HostInvitationForm : Form
         try
         {
             await ReloadInvitationsAsync();
+            ResizeInvitationColumns();
             refreshTimer.Start();
         }
         catch (Exception ex)
@@ -256,7 +258,7 @@ internal sealed class HostInvitationForm : Form
         try
         {
             var invitation = await HostAccessStore.CreateInvitationAsync(
-                opaque, dialog.OneTime, dialog.RequireOwnerApproval, options.Password);
+                opaque, dialog.InvitationName, dialog.OneTime, dialog.RequireOwnerApproval, options.Password);
             await ReloadInvitationsAsync(invitation.Id);
             status.Text = "Invitation created. Share the link or complete code only with the intended person.";
         }
@@ -293,22 +295,21 @@ internal sealed class HostInvitationForm : Form
         if (SelectedInvitation() is not { Revoked: false } invitation) return;
         using var dialog = new InvitationEditDialog(invitation);
         if (dialog.ShowDialog(this) != DialogResult.OK
-            || dialog.RequireOwnerApproval == invitation.RequireOwnerApproval)
+            || (dialog.RequireOwnerApproval == invitation.RequireOwnerApproval
+                && string.Equals(dialog.InvitationName, invitation.Name, StringComparison.Ordinal)))
             return;
 
         editButton.Enabled = false;
         try
         {
-            await HostAccessStore.SetInvitationApprovalRequiredAsync(
-                opaque, invitation.Id, dialog.RequireOwnerApproval);
+            await HostAccessStore.UpdateInvitationSettingsAsync(
+                opaque, invitation.Id, dialog.InvitationName, dialog.RequireOwnerApproval);
             await ReloadInvitationsAsync(invitation.Id);
-            status.Text = dialog.RequireOwnerApproval
-                ? "The host will ask before each connection using this invitation."
-                : "Owner approval is disabled for this invitation; its password is still required.";
+            status.Text = "Invitation settings updated.";
         }
         catch (Exception ex)
         {
-            ShowError("Could not update invitation approval settings.", ex);
+            ShowError("Could not update invitation settings.", ex);
             await ReloadInvitationsAsync(invitation.Id);
         }
         finally { ShowSelectedInvitation(); }
@@ -404,7 +405,8 @@ internal sealed class HostInvitationForm : Form
 
     private static ListViewItem CreateInvitationRow(HostInvitation invitation)
     {
-        var item = new ListViewItem(invitation.CreatedAtUtc.ToLocalTime().ToString("g")) { Tag = invitation };
+        var item = new ListViewItem(invitation.Name) { Tag = invitation };
+        item.SubItems.Add(invitation.CreatedAtUtc.ToLocalTime().ToString("g"));
         item.SubItems.Add(ExpiryFor(invitation));
         item.SubItems.Add(invitation.OneTime ? "One-time" : "Reusable");
         item.SubItems.Add("");
@@ -415,9 +417,10 @@ internal sealed class HostInvitationForm : Form
 
     private static void UpdateInvitationRow(ListViewItem item, HostInvitation invitation)
     {
-        item.SubItems[1].Text = ExpiryFor(invitation);
-        item.SubItems[3].Text = invitation.RequireOwnerApproval ? "Required" : "Disabled";
-        item.SubItems[4].Text = StatusFor(invitation);
+        item.Text = invitation.Name;
+        item.SubItems[2].Text = ExpiryFor(invitation);
+        item.SubItems[4].Text = invitation.RequireOwnerApproval ? "Required" : "Disabled";
+        item.SubItems[5].Text = StatusFor(invitation);
     }
 
     private static string ExpiryFor(HostInvitation invitation)
@@ -467,7 +470,7 @@ internal sealed class HostInvitationForm : Form
 
         var access = invitation.OneTime ? "One-time" : "Reusable";
         var approval = invitation.RequireOwnerApproval ? "Approval required" : "Approval disabled";
-        selectedSummary.Text = $"{access} · {approval} · {StatusFor(invitation)}";
+        selectedSummary.Text = $"{invitation.Name} · {access} · {approval} · {StatusFor(invitation)}";
         viewButton.Enabled = true;
         editButton.Enabled = !invitation.Revoked;
         revokeButton.Enabled = !invitation.Revoked;
@@ -508,6 +511,15 @@ internal sealed class HostInvitationForm : Form
         HostLog.Error(message, exception);
         status.Text = message + " See the host log for details.";
         MessageBox.Show(this, status.Text, "Remote Control Host", MessageBoxButtons.OK, MessageBoxIcon.Error);
+    }
+
+    private static bool ValidateInvitationName(TextBox input, Form dialog)
+    {
+        if (!string.IsNullOrWhiteSpace(input.Text)) return true;
+        MessageBox.Show(dialog, "Enter a name for this invitation.", "Invitation name",
+            MessageBoxButtons.OK, MessageBoxIcon.Information);
+        input.Focus();
+        return false;
     }
 
     private static void ConfigureDialog(Form dialog, string title, Size clientSize)
@@ -574,19 +586,36 @@ internal sealed class HostInvitationForm : Form
 
     private sealed class InvitationCreateDialog : Form
     {
+        private readonly TextBox invitationName = new();
         private readonly ComboBox accessMode = new();
         private readonly CheckBox requireApproval = new();
 
+        internal string InvitationName => invitationName.Text.Trim();
         internal bool OneTime => accessMode.SelectedIndex == 0;
         internal bool RequireOwnerApproval => requireApproval.Checked;
 
         internal InvitationCreateDialog()
         {
-            ConfigureDialog(this, "Create invitation", new Size(500, 350));
-            var root = CreateDialogRoot(6);
+            ConfigureDialog(this, "Create invitation", new Size(500, 410));
+            var root = CreateDialogRoot(8);
             root.Controls.Add(CreateDialogTitle(
                 "New invitation",
-                "Choose how long the invitation remains usable and whether connections need your approval."), 0, 0);
+                "Name this invitation and choose its access and approval settings."), 0, 0);
+
+            root.Controls.Add(new Label
+            {
+                Text = "Invitation name",
+                AutoSize = true,
+                ForeColor = Muted,
+                Font = new Font("Segoe UI", 9, FontStyle.Bold),
+                Margin = new Padding(0, 0, 0, 5),
+            }, 0, 1);
+            invitationName.MaxLength = 80;
+            invitationName.PlaceholderText = "For example, Family PC";
+            invitationName.Dock = DockStyle.Top;
+            StyleInput(invitationName);
+            invitationName.Margin = new Padding(0, 0, 0, 12);
+            root.Controls.Add(invitationName, 0, 2);
 
             var modeLabel = new Label
             {
@@ -596,7 +625,7 @@ internal sealed class HostInvitationForm : Form
                 Font = new Font("Segoe UI", 9, FontStyle.Bold),
                 Margin = new Padding(0, 0, 0, 5),
             };
-            root.Controls.Add(modeLabel, 0, 1);
+            root.Controls.Add(modeLabel, 0, 3);
 
             accessMode.DropDownStyle = ComboBoxStyle.DropDownList;
             accessMode.Items.AddRange(["One-time · 5-minute reconnect", "Reusable until revoked"]);
@@ -604,7 +633,7 @@ internal sealed class HostInvitationForm : Form
             accessMode.Dock = DockStyle.Top;
             StyleInput(accessMode);
             accessMode.Margin = new Padding(0, 0, 0, 12);
-            root.Controls.Add(accessMode, 0, 2);
+            root.Controls.Add(accessMode, 0, 4);
 
             requireApproval.Text = "Ask before each connection";
             requireApproval.Checked = true;
@@ -612,7 +641,7 @@ internal sealed class HostInvitationForm : Form
             requireApproval.ForeColor = Foreground;
             requireApproval.BackColor = Canvas;
             requireApproval.Margin = new Padding(0, 0, 0, 10);
-            root.Controls.Add(requireApproval, 0, 3);
+            root.Controls.Add(requireApproval, 0, 5);
 
             root.Controls.Add(new Label
             {
@@ -621,7 +650,7 @@ internal sealed class HostInvitationForm : Form
                 MaximumSize = new Size(430, 0),
                 ForeColor = Muted,
                 Margin = new Padding(0, 0, 0, 12),
-            }, 0, 4);
+            }, 0, 6);
 
             var buttons = new FlowLayoutPanel
             {
@@ -632,13 +661,19 @@ internal sealed class HostInvitationForm : Form
                 BackColor = Canvas,
                 Margin = new Padding(0),
             };
-            var create = new Button { Text = "Create invitation", DialogResult = DialogResult.OK };
+            var create = new Button { Text = "Create invitation" };
             StyleButton(create, primary: true);
+            create.Click += (_, _) =>
+            {
+                if (!ValidateInvitationName(invitationName, this)) return;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
             var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
             StyleButton(cancel, primary: false);
             buttons.Controls.Add(create);
             buttons.Controls.Add(cancel);
-            root.Controls.Add(buttons, 0, 5);
+            root.Controls.Add(buttons, 0, 7);
             Controls.Add(root);
             AcceptButton = create;
             CancelButton = cancel;
@@ -647,17 +682,34 @@ internal sealed class HostInvitationForm : Form
 
     private sealed class InvitationEditDialog : Form
     {
+        private readonly TextBox invitationName = new();
         private readonly CheckBox requireApproval = new();
 
+        internal string InvitationName => invitationName.Text.Trim();
         internal bool RequireOwnerApproval => requireApproval.Checked;
 
         internal InvitationEditDialog(HostInvitation invitation)
         {
-            ConfigureDialog(this, "Edit invitation settings", new Size(500, 330));
-            var root = CreateDialogRoot(6);
+            ConfigureDialog(this, "Edit invitation settings", new Size(500, 400));
+            var root = CreateDialogRoot(8);
             root.Controls.Add(CreateDialogTitle(
                 "Invitation settings",
-                "Update the approval policy for this invitation."), 0, 0);
+                "Update the invitation name and approval policy."), 0, 0);
+
+            root.Controls.Add(new Label
+            {
+                Text = "Invitation name",
+                AutoSize = true,
+                ForeColor = Muted,
+                Font = new Font("Segoe UI", 9, FontStyle.Bold),
+                Margin = new Padding(0, 0, 0, 5),
+            }, 0, 1);
+            invitationName.Text = invitation.Name;
+            invitationName.MaxLength = 80;
+            invitationName.Dock = DockStyle.Top;
+            StyleInput(invitationName);
+            invitationName.Margin = new Padding(0, 0, 0, 12);
+            root.Controls.Add(invitationName, 0, 2);
 
             root.Controls.Add(new Label
             {
@@ -666,7 +718,7 @@ internal sealed class HostInvitationForm : Form
                 ForeColor = Muted,
                 Font = new Font("Segoe UI", 9, FontStyle.Bold),
                 Margin = new Padding(0, 0, 0, 5),
-            }, 0, 1);
+            }, 0, 3);
             root.Controls.Add(new Label
             {
                 Text = invitation.OneTime ? "One-time · 5-minute reconnect" : "Reusable until revoked",
@@ -675,15 +727,15 @@ internal sealed class HostInvitationForm : Form
                 BackColor = Surface,
                 Padding = new Padding(10, 8, 10, 8),
                 Margin = new Padding(0, 0, 0, 5),
-            }, 0, 2);
+            }, 0, 4);
             root.Controls.Add(new Label
             {
-                Text = "Access type is fixed after creation. You can change the approval policy below.",
+                Text = "Access type is fixed after creation. You can change the name and approval policy below.",
                 AutoSize = true,
                 MaximumSize = new Size(430, 0),
                 ForeColor = Muted,
                 Margin = new Padding(0, 0, 0, 12),
-            }, 0, 3);
+            }, 0, 5);
 
             requireApproval.Text = "Ask before each connection";
             requireApproval.Checked = invitation.RequireOwnerApproval;
@@ -691,7 +743,7 @@ internal sealed class HostInvitationForm : Form
             requireApproval.ForeColor = Foreground;
             requireApproval.BackColor = Canvas;
             requireApproval.Margin = new Padding(0, 0, 0, 12);
-            root.Controls.Add(requireApproval, 0, 4);
+            root.Controls.Add(requireApproval, 0, 6);
 
             var buttons = new FlowLayoutPanel
             {
@@ -702,13 +754,19 @@ internal sealed class HostInvitationForm : Form
                 BackColor = Canvas,
                 Margin = new Padding(0),
             };
-            var save = new Button { Text = "Save settings", DialogResult = DialogResult.OK };
+            var save = new Button { Text = "Save settings" };
             StyleButton(save, primary: true);
+            save.Click += (_, _) =>
+            {
+                if (!ValidateInvitationName(invitationName, this)) return;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
             var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
             StyleButton(cancel, primary: false);
             buttons.Controls.Add(save);
             buttons.Controls.Add(cancel);
-            root.Controls.Add(buttons, 0, 5);
+            root.Controls.Add(buttons, 0, 7);
             Controls.Add(root);
             AcceptButton = save;
             CancelButton = cancel;

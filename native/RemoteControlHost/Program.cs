@@ -73,7 +73,8 @@ internal static class Program
                 var testIdentity = await HostAccessStore.LoadOrCreateAsync(testHelper);
                 await HostAccessStore.ConfigurePasswordAsync(testHelper, options.Password);
                 var testInvitation = await HostAccessStore.CreateInvitationAsync(
-                    testHelper, oneTime: true, requireOwnerApproval: !options.TestNoOwnerApproval,
+                    testHelper, name: "Test invitation", oneTime: true,
+                    requireOwnerApproval: !options.TestNoOwnerApproval,
                     password: options.Password);
                 Console.WriteLine(HostInvitationForm.BuildToken(options, testIdentity, testInvitation));
                 return 0;

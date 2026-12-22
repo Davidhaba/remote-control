@@ -314,7 +314,7 @@ internal sealed class HostTray : IDisposable
     private async Task RunFullControlSetupAsync(bool uninstall)
     {
         if (fullControlSetupRunning) return;
-        if (uninstall) fullControlAutoSetupAttempted = true;
+        fullControlAutoSetupAttempted = true;
         fullControlSetupRunning = true;
         dashboard?.SetFullControlBusy(true);
         if (fullControlMenuItem is not null) fullControlMenuItem.Enabled = false;
@@ -331,7 +331,6 @@ internal sealed class HostTray : IDisposable
             else if (result.Outcome == SetupOutcome.Success)
             {
                 SetAutoSetupDisabled(uninstall);
-                if (!uninstall) fullControlAutoSetupAttempted = false;
             }
             else if (result.Outcome == SetupOutcome.Cancelled)
                 MessageBox.Show("Administrator approval was canceled. Full control remains unavailable; setup will be checked again the next time the host starts.",

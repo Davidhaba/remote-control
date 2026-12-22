@@ -9,6 +9,7 @@ namespace RemoteControlHost;
 internal sealed record HostAccessIdentity(string ServerSetup, string ServerStaticPublicKey, string Fingerprint);
 internal sealed record HostInvitation(
     string Id,
+    string Name,
     string Code,
     string RegistrationRecord,
     DateTimeOffset CreatedAtUtc,
@@ -23,7 +24,8 @@ internal sealed record HostInvitation(
 
 internal static class HostAccessStore
 {
-    private const int StateVersion = 5;
+    private const int StateVersion = 6;
+    private const int MaxInvitationNameLength = 80;
     private const uint UiForbidden = 0x1;
     private static readonly SemaphoreSlim gate = new(1, 1);
     private static readonly string DirectoryPath = Path.Combine(
@@ -77,8 +79,9 @@ internal static class HostAccessStore
     }
 
     internal static async Task<HostInvitation> CreateInvitationAsync(
-        OpaqueServerProcess opaque, bool oneTime, bool requireOwnerApproval, string password)
+        OpaqueServerProcess opaque, string name, bool oneTime, bool requireOwnerApproval, string password)
     {
+        name = NormalizeInvitationName(name);
         await gate.WaitAsync();
         try
         {
@@ -89,6 +92,7 @@ internal static class HostAccessStore
             var invitation = new StoredInvitation
             {
                 Id = id,
+                Name = name,
                 Code = code,
                 RegistrationRecord = record,
                 CreatedAtUtc = DateTimeOffset.UtcNow,
@@ -113,26 +117,29 @@ internal static class HostAccessStore
             var record = await CreateRegistrationRecordAsync(
                 opaque, state.ServerSetup, relayCode, relayCode, password);
             return new HostInvitation(
-                relayCode, relayCode, record, DateTimeOffset.UtcNow,
+                relayCode, "Temporary PC ID", relayCode, record, DateTimeOffset.UtcNow,
                 OneTime: false, RequireOwnerApproval: true, Revoked: false,
                 AcceptedAtUtc: null, ReconnectUntilUtc: null);
         }
         finally { gate.Release(); }
     }
 
-    internal static async Task SetInvitationApprovalRequiredAsync(OpaqueServerProcess opaque, string id, bool required)
+    internal static async Task UpdateInvitationSettingsAsync(
+        OpaqueServerProcess opaque, string id, string name, bool requireOwnerApproval)
     {
+        name = NormalizeInvitationName(name);
         await gate.WaitAsync();
         try
         {
             var (state, _) = await LoadStateAsync(opaque);
             var invitation = state.Invitations.FirstOrDefault(item => item.Id == id)
                 ?? throw new KeyNotFoundException("Invitation was not found.");
-            if (!invitation.Revoked && invitation.RequireOwnerApproval != required)
+            if (!invitation.Revoked
+                && (invitation.Name != name || invitation.RequireOwnerApproval != requireOwnerApproval))
                 await SaveStateAsync(state with
                 {
                     Invitations = [.. state.Invitations.Select(item => item.Id == id
-                        ? item with { RequireOwnerApproval = required }
+                        ? item with { Name = name, RequireOwnerApproval = requireOwnerApproval }
                         : item)]
                 });
         }
@@ -332,7 +339,9 @@ internal static class HostAccessStore
                     || invitation.CreatedAtUtc == default
                     || !ids.Add(invitation.Id))
                     continue;
-                valid.Add(invitation);
+                valid.Add(string.IsNullOrWhiteSpace(invitation.Name)
+                    ? invitation with { Name = "Invitation" }
+                    : invitation);
             }
             if (valid.Count != state.Invitations.Count)
                 state = state with { Invitations = valid };
@@ -365,9 +374,17 @@ internal static class HostAccessStore
     }
 
     private static HostInvitation ToPublic(StoredInvitation invitation) =>
-        new(invitation.Id, invitation.Code, invitation.RegistrationRecord, invitation.CreatedAtUtc,
+        new(invitation.Id, invitation.Name, invitation.Code, invitation.RegistrationRecord, invitation.CreatedAtUtc,
             invitation.OneTime, invitation.RequireOwnerApproval, invitation.Revoked,
             invitation.AcceptedAtUtc, invitation.ReconnectUntilUtc);
+
+    private static string NormalizeInvitationName(string name)
+    {
+        var normalized = name.Trim();
+        if (normalized.Length is 0 or > MaxInvitationNameLength || normalized.Any(char.IsControl))
+            throw new ArgumentException($"Invitation names must contain 1 to {MaxInvitationNameLength} printable characters.", nameof(name));
+        return normalized;
+    }
 
     internal static string CreateOpaqueCredential(string invitationCode, string password) =>
         invitationCode + ":" + password;
@@ -506,6 +523,7 @@ internal static class HostAccessStore
     private sealed record StoredInvitation
     {
         public string Id { get; init; } = "";
+        public string Name { get; init; } = "Invitation";
         public string Code { get; init; } = "";
         public string RegistrationRecord { get; init; } = "";
         public DateTimeOffset CreatedAtUtc { get; init; }
