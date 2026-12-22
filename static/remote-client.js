@@ -2452,79 +2452,161 @@ const VIRTUAL_MODIFIERS = new Set([
     'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight',
 ]);
 
-const VIRTUAL_KEYBOARD_BLOCKS = [
-    {
-        className: 'keyboard-main',
-        rows: [
-            [['Escape', 'Esc'], ['F1', 'F1'], ['F2', 'F2'], ['F3', 'F3'], ['F4', 'F4'],
-                ['F5', 'F5'], ['F6', 'F6'], ['F7', 'F7'], ['F8', 'F8'], ['F9', 'F9'],
-                ['F10', 'F10'], ['F11', 'F11'], ['F12', 'F12'], ['PrintScreen', 'PrtSc'],
-                ['ScrollLock', 'ScrLk'], ['Pause', 'Pause']],
-            [['Backquote', '`'], ['Digit1', '1'], ['Digit2', '2'], ['Digit3', '3'], ['Digit4', '4'],
-                ['Digit5', '5'], ['Digit6', '6'], ['Digit7', '7'], ['Digit8', '8'], ['Digit9', '9'],
-                ['Digit0', '0'], ['Minus', '-'], ['Equal', '='], ['Backspace', 'Backspace', 2]],
-            [['Tab', 'Tab', 1.5], ['KeyQ', 'Q'], ['KeyW', 'W'], ['KeyE', 'E'], ['KeyR', 'R'],
-                ['KeyT', 'T'], ['KeyY', 'Y'], ['KeyU', 'U'], ['KeyI', 'I'], ['KeyO', 'O'],
-                ['KeyP', 'P'], ['BracketLeft', '['], ['BracketRight', ']'], ['Backslash', '\\', 1.5]],
-            [['CapsLock', 'Caps Lock', 1.8], ['KeyA', 'A'], ['KeyS', 'S'], ['KeyD', 'D'], ['KeyF', 'F'],
-                ['KeyG', 'G'], ['KeyH', 'H'], ['KeyJ', 'J'], ['KeyK', 'K'], ['KeyL', 'L'],
-                ['Semicolon', ';'], ['Quote', "'"], ['Enter', 'Enter', 2.2]],
-            [['ShiftLeft', 'Shift', 2.2], ['KeyZ', 'Z'], ['KeyX', 'X'], ['KeyC', 'C'], ['KeyV', 'V'],
-                ['KeyB', 'B'], ['KeyN', 'N'], ['KeyM', 'M'], ['Comma', ','], ['Period', '.'],
-                ['Slash', '/'], ['ShiftRight', 'Shift', 2.8]],
-            [['ControlLeft', 'Ctrl', 1.4], ['MetaLeft', 'Win', 1.2], ['AltLeft', 'Alt', 1.2],
-                ['Space', 'Space', 6.2], ['AltRight', 'Alt', 1.2], ['MetaRight', 'Win', 1.2],
-                ['ContextMenu', 'Menu', 1.2], ['ControlRight', 'Ctrl', 1.4]],
-        ],
-    },
-    {
-        className: 'keyboard-navigation',
-        rows: [
-            [['Insert', 'Ins'], ['Home', 'Home'], ['PageUp', 'PgUp']],
-            [['Delete', 'Del'], ['End', 'End'], ['PageDown', 'PgDn']],
-            [],
-            [['ArrowUp', '▲', 1]],
-            [['ArrowLeft', '◀'], ['ArrowDown', '▼'], ['ArrowRight', '▶']],
-        ],
-    },
-    {
-        className: 'keyboard-numpad',
-        rows: [
-            [['NumLock', 'Num'], ['NumpadDivide', '/'], ['NumpadMultiply', '*'], ['NumpadSubtract', '-']],
-            [['Numpad7', '7'], ['Numpad8', '8'], ['Numpad9', '9'], ['NumpadAdd', '+']],
-            [['Numpad4', '4'], ['Numpad5', '5'], ['Numpad6', '6']],
-            [['Numpad1', '1'], ['Numpad2', '2'], ['Numpad3', '3'], ['NumpadEnter', 'Enter']],
-            [['Numpad0', '0', 2], ['NumpadDecimal', '.']],
-        ],
-    },
+let virtualKeyboardFnLayer = false;
+
+const VIRTUAL_KEYBOARD_LAYOUTS = {
+    standard: [
+        {
+            className: 'keyboard-main',
+            rows: [
+                [['Backquote', '`', 1, '~'], ['Digit1', '1', 1, '!'], ['Digit2', '2', 1, '@'],
+                    ['Digit3', '3', 1, '#'], ['Digit4', '4', 1, '$'], ['Digit5', '5', 1, '%'],
+                    ['Digit6', '6', 1, '^'], ['Digit7', '7', 1, '&'], ['Digit8', '8', 1, '*'],
+                    ['Digit9', '9', 1, '('], ['Digit0', '0', 1, ')'], ['Minus', '-', 1, '_'],
+                    ['Equal', '=', 1, '+'], ['Backspace', '⌫', 1.4]],
+                [['Tab', '⇥', 1.4], ['KeyQ', 'q'], ['KeyW', 'w'], ['KeyE', 'e'], ['KeyR', 'r'],
+                    ['KeyT', 't'], ['KeyY', 'y'], ['KeyU', 'u'], ['KeyI', 'i'], ['KeyO', 'o'],
+                    ['KeyP', 'p'], ['BracketLeft', '[', 1, '{'], ['BracketRight', ']', 1, '}'],
+                    ['Backslash', '\\', 1, '|']],
+                [['KeyA', 'a'], ['KeyS', 's'], ['KeyD', 'd'], ['KeyF', 'f'], ['KeyG', 'g'],
+                    ['KeyH', 'h'], ['KeyJ', 'j'], ['KeyK', 'k'], ['KeyL', 'l'],
+                    ['Semicolon', ';', 1, ':'], ['Quote', "'", 1, '"'], ['Enter', '↵', 1.5]],
+                [['ShiftLeft', '⇧', 1.7], ['KeyZ', 'z'], ['KeyX', 'x'], ['KeyC', 'c'], ['KeyV', 'v'],
+                    ['KeyB', 'b'], ['KeyN', 'n'], ['KeyM', 'm'], ['Comma', ',', 1, '<'],
+                    ['Period', '.', 1, '>'], ['Slash', '/', 1, '?'], ['ShiftRight', '⇧', 1.7]],
+            ],
+        },
+    ],
+    fn: [
+        {
+            className: 'keyboard-functions',
+            columns: 5,
+            rows: [
+                [['Escape', 'Esc'], ['F1', 'F1'], ['F2', 'F2'], ['F3', 'F3'], ['F4', 'F4']],
+                [['PrintScreen', 'PrtSc'], ['F5', 'F5'], ['F6', 'F6'], ['F7', 'F7'], ['F8', 'F8']],
+                [['ScrollLock', 'ScrLk'], ['F9', 'F9'], ['F10', 'F10'], ['F11', 'F11'], ['F12', 'F12']],
+                [['Spacer', '', 2], ['Pause', 'Pause'], ['Spacer', '', 2]],
+            ],
+        },
+        {
+            className: 'keyboard-numpad',
+            columns: 4,
+            rows: [
+                [['NumLock', 'Num'], ['NumpadDivide', '/'], ['NumpadMultiply', '*'], ['NumpadSubtract', '-']],
+                [['Numpad7', '7'], ['Numpad8', '8'], ['Numpad9', '9'], ['NumpadAdd', '+']],
+                [['Numpad4', '4'], ['Numpad5', '5'], ['Numpad6', '6'], ['NumpadEnter', '↵']],
+                [['Numpad1', '1'], ['Numpad2', '2'], ['Numpad3', '3']],
+                [['Numpad0', '0', 2], ['NumpadDecimal', '.']],
+            ],
+        },
+        {
+            className: 'keyboard-navigation',
+            columns: 3,
+            rows: [
+                [['Insert', 'Ins'], ['Home', 'Home'], ['PageUp', 'PgUp']],
+                [['Delete', 'Del'], ['End', 'End'], ['PageDown', 'PgDn']],
+                [['Spacer', ''], ['ArrowUp', '↑'], ['Spacer', '']],
+                [['ArrowLeft', '←'], ['ArrowDown', '↓'], ['ArrowRight', '→']],
+            ],
+        },
+    ],
+};
+
+const VIRTUAL_KEYBOARD_BOTTOM_ROW = [
+    ['Fn', 'Fn', 1.15], ['ControlLeft', 'Ctrl', 1.15], ['MetaLeft', 'Win', 1.05],
+    ['AltLeft', 'Alt', 1], ['Space', 'Space', 3.8], ['AltRight', 'Alt', 1],
+    ['MetaRight', 'Win', 1.05], ['ControlRight', 'Ctrl', 1.15],
 ];
+
+const VIRTUAL_SHIFT_LABELS = new Map([
+    ['KeyA', 'A'], ['KeyB', 'B'], ['KeyC', 'C'], ['KeyD', 'D'], ['KeyE', 'E'],
+    ['KeyF', 'F'], ['KeyG', 'G'], ['KeyH', 'H'], ['KeyI', 'I'], ['KeyJ', 'J'],
+    ['KeyK', 'K'], ['KeyL', 'L'], ['KeyM', 'M'], ['KeyN', 'N'], ['KeyO', 'O'],
+    ['KeyP', 'P'], ['KeyQ', 'Q'], ['KeyR', 'R'], ['KeyS', 'S'], ['KeyT', 'T'],
+    ['KeyU', 'U'], ['KeyV', 'V'], ['KeyW', 'W'], ['KeyX', 'X'], ['KeyY', 'Y'], ['KeyZ', 'Z'],
+]);
 
 function setupVirtualKeyboard() {
     const keyboard = document.getElementById('virtualKeyboard');
     if (!keyboard || keyboard.childElementCount) return;
-    for (const block of VIRTUAL_KEYBOARD_BLOCKS) {
+    renderVirtualKeyboard();
+}
+
+function renderVirtualKeyboard() {
+    const keyboard = document.getElementById('virtualKeyboard');
+    if (!keyboard) return;
+    keyboard.replaceChildren();
+    keyboard.classList.toggle('fn-layer', virtualKeyboardFnLayer);
+    for (const block of VIRTUAL_KEYBOARD_LAYOUTS[virtualKeyboardFnLayer ? 'fn' : 'standard']) {
         const section = document.createElement('div');
         section.className = `virtual-keyboard-block ${block.className}`;
+        if (block.columns) section.style.setProperty('--keyboard-columns', block.columns);
         for (const row of block.rows) {
             const rowElement = document.createElement('div');
             rowElement.className = 'virtual-keyboard-row';
-            for (const [code, label, units = 1] of row) {
-                const button = document.createElement('button');
-                button.type = 'button';
-                button.className = 'virtual-key';
-                if (VIRTUAL_MODIFIERS.has(code)) button.classList.add('modifier-key');
-                button.dataset.code = code;
-                button.style.setProperty('--key-units', units);
-                button.textContent = label;
-                button.setAttribute('aria-label', `${label} key${VIRTUAL_MODIFIERS.has(code) ? ', toggle modifier' : ''}`);
-                button.setAttribute('aria-pressed', 'false');
-                button.addEventListener('click', event => pressVirtualKey(code, event.currentTarget));
-                rowElement.append(button);
-            }
+            row.forEach(key => rowElement.append(createVirtualKey(key)));
             section.append(rowElement);
         }
         keyboard.append(section);
     }
+    const bottomRow = document.createElement('div');
+    bottomRow.className = 'virtual-keyboard-row keyboard-bottom-row';
+    VIRTUAL_KEYBOARD_BOTTOM_ROW.forEach(key => bottomRow.append(createVirtualKey(key)));
+    keyboard.append(bottomRow);
+    updateVirtualKeyLabels();
+}
+
+function createVirtualKey([code, label, units = 1, shiftedLabel = '']) {
+    if (code === 'Spacer') {
+        const spacer = document.createElement('span');
+        spacer.className = 'virtual-key-spacer';
+        spacer.setAttribute('aria-hidden', 'true');
+        spacer.style.setProperty('--key-units', units);
+        return spacer;
+    }
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'virtual-key';
+    if (VIRTUAL_MODIFIERS.has(code)) button.classList.add('modifier-key');
+    if (code === 'ShiftLeft' || code === 'ShiftRight') button.classList.add('shift-key');
+    if (code === 'Fn') button.classList.add('fn-key');
+    button.dataset.code = code;
+    button.dataset.label = label;
+    if (shiftedLabel) button.dataset.shiftLabel = shiftedLabel;
+    button.style.setProperty('--key-units', units);
+    button.textContent = label;
+    button.setAttribute('aria-label', `${label} key${VIRTUAL_MODIFIERS.has(code) || code === 'Fn' ? ', toggle' : ''}`);
+    button.setAttribute('aria-pressed', 'false');
+    button.addEventListener('click', event => {
+        if (code === 'Fn') {
+            virtualKeyboardFnLayer = !virtualKeyboardFnLayer;
+            renderVirtualKeyboard();
+            document.querySelector('#virtualKeyboard .fn-key')?.focus();
+            return;
+        }
+        pressVirtualKey(code, event.currentTarget);
+    });
+    return button;
+}
+
+function updateVirtualKeyLabels() {
+    const shifted = pressedKeys.has('ShiftLeft') || pressedKeys.has('ShiftRight');
+    document.querySelectorAll('.virtual-keyboard .virtual-key').forEach(button => {
+        const label = shifted
+            ? button.dataset.shiftLabel || VIRTUAL_SHIFT_LABELS.get(button.dataset.code) || button.dataset.label
+            : button.dataset.label;
+        button.textContent = label;
+        const modifier = VIRTUAL_MODIFIERS.has(button.dataset.code);
+        button.setAttribute('aria-label', `${label} key${modifier ? ', toggle modifier' : ''}`);
+        const active = VIRTUAL_MODIFIERS.has(button.dataset.code) && pressedKeys.has(button.dataset.code);
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
+    });
+    document.querySelectorAll('.virtual-key.fn-key').forEach(button => {
+        button.classList.toggle('active', virtualKeyboardFnLayer);
+        button.setAttribute('aria-pressed', String(virtualKeyboardFnLayer));
+        button.setAttribute('aria-label', `Fn key, ${virtualKeyboardFnLayer ? 'return to' : 'show'} ${virtualKeyboardFnLayer ? 'standard' : 'extended'} keyboard`);
+    });
 }
 
 function pressVirtualKey(code, button) {
@@ -2542,11 +2624,10 @@ function pressVirtualKey(code, button) {
 }
 
 function updateVirtualModifierButtons() {
-    document.querySelectorAll('.virtual-key.modifier-key').forEach(button => {
-        const active = pressedKeys.has(button.dataset.code);
-        button.classList.toggle('active', active);
-        button.setAttribute('aria-pressed', String(active));
-    });
+    updateVirtualKeyLabels();
+    const releaseButton = document.getElementById('releaseVirtualModifiersButton');
+    if (releaseButton)
+        releaseButton.hidden = !document.querySelector('.virtual-key.modifier-key.active');
 }
 
 function releaseVirtualKeyboardModifiers() {
@@ -2794,7 +2875,10 @@ function showKeyboardPanelTab(tabName) {
     clearTimeout(keyboardTabSwitchTimer);
     buttons.forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tabName));
     const releaseModifiers = document.getElementById('releaseVirtualModifiersButton');
-    if (releaseModifiers) releaseModifiers.hidden = tabName !== 'keyboard';
+    if (releaseModifiers) {
+        const hasLatchedModifier = Array.from(VIRTUAL_MODIFIERS).some(code => pressedKeys.has(code));
+        releaseModifiers.hidden = tabName !== 'keyboard' || !hasLatchedModifier;
+    }
     if (currentTab) currentTab.classList.remove('active');
     tabs.forEach(tab => tab.setAttribute('aria-hidden', String(tab !== targetTab)));
 

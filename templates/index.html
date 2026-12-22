@@ -280,8 +280,9 @@
                     onclick="showKeyboardPanelTab('keyboard')">Keyboard</button>
                 <button type="button" class="btn btn-ghost virtual-key-release"
                     id="releaseVirtualModifiersButton"
-                    onclick="releaseVirtualKeyboardModifiers()" hidden>
-                    <i class="fa fa-undo" aria-hidden="true"></i> Release modifiers
+                    onclick="releaseVirtualKeyboardModifiers()"
+                    aria-label="Release held modifiers" title="Release held modifiers" hidden>
+                    <i class="fa fa-undo" aria-hidden="true"></i>
                 </button>
             </div>
             <div class="panel-content">
@@ -294,17 +295,16 @@
                             <div class="key-helpers">
                                 <button class="btn btn-ghost" onclick="sendKey('esc')">Esc</button>
                                 <button class="btn btn-ghost" onclick="sendKey('tab')">Tab</button>
+                                <button class="btn btn-ghost" onclick="sendKey('space')">Space</button>
                                 <button class="btn btn-ghost" onclick="sendKey('backspace')">Backspace</button>
                                 <button class="btn btn-ghost" onclick="sendKey('delete')">Del</button>
-                                <button class="btn btn-ghost" onclick="sendKey('space')">Space</button>
                                 <button class="btn btn-ghost" onclick="sendKey('return')">Enter</button>
                             </div>
                         </div>
                     </div>
                 </div>
                 <div class="panel-tab" id="panel-keyboard">
-                    <div class="virtual-keyboard-scroll" tabindex="0"
-                        aria-label="Virtual PC keyboard. Scroll horizontally to reach every key.">
+                    <div class="virtual-keyboard-scroll" tabindex="0" aria-label="Compact virtual PC keyboard">
                         <div class="virtual-keyboard" id="virtualKeyboard"></div>
                     </div>
                 </div>
