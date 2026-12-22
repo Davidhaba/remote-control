@@ -49,8 +49,7 @@
             <section class="card sidebar connect-card">
                 <div class="card-header">
                     <div>
-                        <div class="section-kicker">PRIVATE INVITATION</div>
-                        <div class="card-title">Connect to a computer</div>
+                        <div class="section-kicker">Connect to a computer</div>
                         <div class="card-subtitle">Enter the invitation and the separate password provided by the host
                             owner.</div>
                     </div>
@@ -60,20 +59,18 @@
                     <label for="invitationInput">Invitation link/code or 12-digit PC ID</label>
                     <textarea id="invitationInput" rows="4" autocomplete="off" autocapitalize="off" spellcheck="false"
                         placeholder="Paste an invitation or enter a 12-digit PC ID" required></textarea>
-                    <label for="hostPassword">Host connection password</label>
-                    <input id="hostPassword" type="password" autocomplete="off" minlength="12" maxlength="128" required
+                    <label for="hostPassword" style="margin-top: 16px;">Host connection password</label>
+                    <input id="hostPassword" type="password" autocomplete="current-password" minlength="12" maxlength="128" required
                         placeholder="Enter the password shared by the host owner">
                     <div id="invitationInfo" class="info-text subdued" aria-live="polite"></div>
                     <div class="controls">
                         <button class="btn btn-primary" id="invitationConnectButton" type="submit">
-                            <i class="fa fa-lock"></i> Connect
-                        </button>
+                            <i class="fa fa-lock"></i> Connect</button>
                     </div>
                 </form>
                 <div id="savedInvitations" class="saved-invitations" aria-label="Saved PCs"></div>
                 <p class="info-text subdued">A 12-digit PC ID only finds a host while it is connected to the relay. The
-                    host password is still required, and the owner may need to approve the connection. Passwords are
-                    verified with OPAQUE and are not sent to the relay as plain text.</p>
+                    host password is still required, and the owner may need to approve the connection.</p>
             </section>
         </main>
     </div>
@@ -110,7 +107,8 @@
                     <i class="fa fa-keyboard-o"></i>
                     <t>Keyboard</t>
                 </button>
-                <button class="btn btn-ghost btn-wit" id="touchModeBtn" onclick="toggleTouchModePanel()" style="display:none;" hidden>
+                <button class="btn btn-ghost btn-wit" id="touchModeBtn" onclick="toggleTouchModePanel()"
+                    style="display:none;" hidden>
                     <i class="fa fa-hand-pointer-o"></i>
                     <t>Touch Mode</t>
                 </button>
@@ -218,9 +216,8 @@
             </div>
         </div>
 
-        <div class="mobile-control-mode" id="mobileControlMode" style="display:none;"
-            role="dialog" aria-modal="true" aria-labelledby="touchModeTitle"
-            aria-hidden="true" onclick="closeTouchModePanel(event)">
+        <div class="mobile-control-mode" id="mobileControlMode" style="display:none;" role="dialog" aria-modal="true"
+            aria-labelledby="touchModeTitle" aria-hidden="true" onclick="closeTouchModePanel(event)">
             <div class="mobile-control-container" onclick="event.stopPropagation()">
                 <button type="button" class="mobile-control-close btn btn-ghost btn-square"
                     onclick="closeTouchModePanel()" aria-label="Close touch mode selection">
@@ -248,8 +245,8 @@
                             <span><i class="fa fa-check" aria-hidden="true"></i> Precise at high zoom</span>
                         </span>
                     </button>
-                    <button type="button" class="mode-option" data-mode="touch"
-                        onclick="setTouchInputMode('touch')" aria-pressed="false">
+                    <button type="button" class="mode-option" data-mode="touch" onclick="setTouchInputMode('touch')"
+                        aria-pressed="false">
                         <span class="mode-option-top">
                             <span class="mode-option-icon"><i class="fa fa-hand-o-up" aria-hidden="true"></i></span>
                         </span>
@@ -267,7 +264,8 @@
                 </div>
                 <div class="touch-gesture-tip">
                     <i class="fa fa-expand" aria-hidden="true"></i>
-                    <span>Pinch to zoom or move two fingers together to scroll. In Direct touch, adding a second finger cancels the Windows touch.</span>
+                    <span>Pinch to zoom or move two fingers together to scroll. In Direct touch, adding a second finger
+                        cancels the Windows touch.</span>
                 </div>
             </div>
         </div>
@@ -278,10 +276,9 @@
                     onclick="showKeyboardPanelTab('textinput')">Text input</button>
                 <button class="btn btn-ghost" data-tab="keyboard"
                     onclick="showKeyboardPanelTab('keyboard')">Keyboard</button>
-                <button type="button" class="btn btn-ghost virtual-key-release"
-                    id="releaseVirtualModifiersButton"
-                    onclick="releaseVirtualKeyboardModifiers()"
-                    aria-label="Release held modifiers" title="Release held modifiers" hidden>
+                <button type="button" class="btn btn-ghost virtual-key-release" id="releaseVirtualModifiersButton"
+                    onclick="releaseVirtualKeyboardModifiers()" aria-label="Release held modifiers"
+                    title="Release held modifiers" hidden>
                     <i class="fa fa-undo" aria-hidden="true"></i>
                 </button>
             </div>
@@ -323,115 +320,124 @@
     <div id="accountModal" class="modal-backdrop" onclick="hideAccountModal(event)">
         <article class="modal-content account-modal" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle"
             onclick="event.stopPropagation()">
-            <button type="button" class="modal-close" onclick="hideAccountModal()" aria-label="Close">
-                <i class="fa fa-times"></i>
-            </button>
-            <div class="section-kicker">CLOUD ACCOUNT</div>
-            <h2 id="accountModalTitle">Save PCs securely</h2>
-            <div id="accountLoggedOut">
-                <p class="modal-copy">Sign in or create an account to sync encrypted invitations between browsers on
-                    this relay.</p>
-                <label for="accountEmail">Email</label>
-                <input id="accountEmail" type="email" autocomplete="email" maxlength="254">
-                <label for="accountPassword">Password</label>
-                <input id="accountPassword" type="password" autocomplete="current-password" minlength="12"
-                    maxlength="128">
-                <div class="account-actions">
-                    <button type="button" class="btn btn-primary" id="accountLoginButton" onclick="accountLogin()">
-                        <i class="fa fa-sign-in" aria-hidden="true"></i><span>Sign in</span>
-                    </button>
-                    <button type="button" class="btn btn-ghost" id="accountRegisterButton" onclick="accountRegister()">
-                        <i class="fa fa-user-plus" aria-hidden="true"></i><span>Create account</span>
-                    </button>
+            <div class="modal-header">
+                <div class="section-kicker" id="accountModalTitle">Cloud Account</div>
+                <button type="button" class="modal-close" onclick="hideAccountModal()" aria-label="Close"><i
+                        class="fa fa-times"></i></button>
+            </div>
+            <div class="modal-body">
+                <div id="accountLoggedOut">
+                    <p class="modal-copy">Sign in or create an account to sync encrypted invitations between browsers on
+                        this relay.</p>
+                    <label for="accountEmail">Email</label>
+                    <input id="accountEmail" type="email" autocomplete="email" maxlength="254">
+                    <label for="accountPassword">Password</label>
+                    <input id="accountPassword" type="password" autocomplete="current-password" minlength="12"
+                        maxlength="128">
+                    <div class="account-actions">
+                        <button type="button" class="btn btn-primary" id="accountLoginButton" onclick="accountLogin()">
+                            <i class="fa fa-sign-in" aria-hidden="true"></i><span> Sign in</span>
+                        </button>
+                        <button type="button" class="btn btn-ghost" id="accountRegisterButton"
+                            onclick="accountRegister()">
+                            <i class="fa fa-user-plus" aria-hidden="true"></i><span> Create account</span>
+                        </button>
+                    </div>
                 </div>
-            </div>
-            <div id="accountLoggedIn" hidden>
-                <p class="modal-copy">Signed in as <strong id="accountEmailDisplay"></strong></p>
-                <p id="accountCloudKeyNotice" class="modal-copy" hidden>
-                    To restore your existing encrypted PCs on this device, sign out and sign in once more.
-                    This browser will then remember the encryption key. Connecting still requires the PC password.
-                </p>
-                <div class="account-actions">
-                    <button type="button" class="btn btn-ghost" id="accountRevokeButton"
-                        onclick="accountRevokeSessions()">Sign out other devices</button>
-                    <button type="button" class="btn btn-ghost" id="accountLogoutButton" onclick="accountLogout()">Sign
-                        out</button>
+                <div id="accountLoggedIn" hidden>
+                    <p class="modal-copy">Signed in as <strong id="accountEmailDisplay"></strong></p>
+                    <p id="accountCloudKeyNotice" class="modal-copy" hidden>
+                        To restore your existing encrypted PCs on this device, sign out and sign in once more.
+                        This browser will then remember the encryption key. Connecting still requires the PC password.
+                    </p>
+                    <div class="account-actions">
+                        <button type="button" class="btn btn-ghost" id="accountRevokeButton"
+                            onclick="accountRevokeSessions()">Sign out other devices</button>
+                        <button type="button" class="btn btn-ghost" id="accountLogoutButton"
+                            onclick="accountLogout()">Sign
+                            out</button>
+                    </div>
+                    <label for="accountDeletePassword">Delete account password</label>
+                    <input id="accountDeletePassword" type="password" autocomplete="current-password" minlength="12"
+                        maxlength="128">
+                    <button type="button" class="btn btn-ghost account-danger" id="accountDeleteButton"
+                        onclick="accountDelete()">Delete account</button>
                 </div>
-                <label for="accountDeletePassword">Delete account password</label>
-                <input id="accountDeletePassword" type="password" autocomplete="current-password" minlength="12"
-                    maxlength="128">
-                <button type="button" class="btn btn-ghost account-danger" id="accountDeleteButton"
-                    onclick="accountDelete()">Delete account</button>
+                <div id="accountProgress" class="account-progress" role="status" aria-live="polite" hidden>
+                    <i class="fa fa-spinner fa-spin" aria-hidden="true"></i>
+                    <span id="accountProgressText"></span>
+                </div>
+                <div id="accountStatus" class="info-text subdued" aria-live="polite"></div>
             </div>
-            <div id="accountProgress" class="account-progress" role="status" aria-live="polite" hidden>
-                <i class="fa fa-spinner fa-spin" aria-hidden="true"></i>
-                <span id="accountProgressText"></span>
-            </div>
-            <div id="accountStatus" class="info-text subdued" aria-live="polite"></div>
         </article>
     </div>
 
     <div id="setupModal" class="modal-backdrop" onclick="hideSetupModal(event)">
         <article class="modal-content setup-modal" role="dialog" aria-modal="true" aria-labelledby="setupModalTitle"
             onclick="event.stopPropagation();">
-            <div class="setup-modal-header">
-                <div>
-                    <div class="section-kicker">QUICK START</div>
-                    <h2 id="setupModalTitle">Run the host</h2>
-                </div>
+            <div class="modal-header">
+                <div class="section-kicker" id="setupModalTitle">Quick Start</div>
                 <button type="button" class="modal-close" aria-label="Close instructions"
                     onclick="hideSetupModal()">&times;</button>
             </div>
-
-            <div class="setup-steps">
-                <div class="setup-step">
-                    <span class="setup-step-number">01</span>
-                    <div><strong>Download the Windows host</strong>
-                        <p>Download the ZIP on the computer you want to control, then extract all files to a folder.</p>
-                        <div class="setup-step-downloads">
-                            <a class="btn btn-primary" href="{{ url_for('download_host') }}"><i
-                                    class="fa fa-download"></i> Download Windows host</a>
-                            <a class="btn btn-ghost" href="{{ url_for('download_certificate_file') }}"><i
-                                    class="fa fa-certificate"></i> Download certificate</a>
+            <div class="modal-body">
+                <div class="setup-steps">
+                    <div class="setup-step">
+                        <span class="setup-step-number">01</span>
+                        <div><strong>Download the Windows host</strong>
+                            <p>Download the ZIP on the computer you want to control, then extract all files to a folder.
+                            </p>
+                            <div class="setup-step-downloads">
+                                <a class="btn btn-primary" href="{{ url_for('download_host') }}"><i
+                                        class="fa fa-download"></i> Download Windows host</a>
+                                <a class="btn btn-ghost" href="{{ url_for('download_certificate_file') }}"><i
+                                        class="fa fa-certificate"></i> Download certificate</a>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="setup-step">
+                        <span class="setup-step-number">02</span>
+                        <div><strong>Start the Windows host</strong>
+                            <p>On 64-bit Windows, run RemoteControlHost_win64.exe. On 32-bit Windows, open the x86
+                                folder
+                                and run RemoteControlHost_win32.exe. Keep each host beside its matching ffmpeg.exe and
+                                any
+                                included DLLs. No Python or .NET installation is required.</p>
+                        </div>
+                    </div>
+                    <div class="setup-step">
+                        <span class="setup-step-number">03</span>
+                        <div><strong>Connect the host</strong>
+                            <p>Start the host and use its tray menu to create an invitation. Keep the host running and
+                                allow
+                                network access if Windows Firewall asks.</p>
+                        </div>
+                    </div>
+                    <div class="setup-step">
+                        <span class="setup-step-number">04</span>
+                        <div><strong>Connect here</strong>
+                            <p>Open the invitation link or paste its complete code here. The owner can require approval
+                                for
+                                every connection. You can also connect from a phone or tablet.</p>
                         </div>
                     </div>
                 </div>
-                <div class="setup-step">
-                    <span class="setup-step-number">02</span>
-                    <div><strong>Start the Windows host</strong>
-                        <p>On 64-bit Windows, run RemoteControlHost_win64.exe. On 32-bit Windows, open the x86 folder
-                            and run RemoteControlHost_win32.exe. Keep each host beside its matching ffmpeg.exe and any
-                            included DLLs. No Python or .NET installation is required.</p>
-                    </div>
+                <details class="setup-certificate">
+                    <summary>About the signing certificate</summary>
+                    <p>The host uses a self-signed “Remote Control Server” certificate. Installing it is optional. To
+                        trust
+                        this publisher, open the CRT, check that its thumbprint matches the certificate in the EXE's
+                        Properties → Digital Signatures, then choose Install Certificate → Current User → Trusted Root
+                        Certification Authorities.</p>
+                    <p>Only install a certificate from a publisher you trust. This adds trust for that publisher's
+                        signatures; SmartScreen or antivirus warnings may still appear.</p>
+                </details>
+                <div class="setup-note"><i class="fa fa-info-circle"></i> Ask the host owner for an invitation link or
+                    code.
+                    Hosts are not listed publicly.</div>
+                <div class="modal-actions setup-actions">
+                    <button type="button" class="btn btn-ghost" onclick="hideSetupModal()">Close</button>
                 </div>
-                <div class="setup-step">
-                    <span class="setup-step-number">03</span>
-                    <div><strong>Connect the host</strong>
-                        <p>Start the host and use its tray menu to create an invitation. Keep the host running and allow
-                            network access if Windows Firewall asks.</p>
-                    </div>
-                </div>
-                <div class="setup-step">
-                    <span class="setup-step-number">04</span>
-                    <div><strong>Connect here</strong>
-                        <p>Open the invitation link or paste its complete code here. The owner can require approval for
-                            every connection. You can also connect from a phone or tablet.</p>
-                    </div>
-                </div>
-            </div>
-            <details class="setup-certificate">
-                <summary>About the signing certificate</summary>
-                <p>The host uses a self-signed “Remote Control Server” certificate. Installing it is optional. To trust
-                    this publisher, open the CRT, check that its thumbprint matches the certificate in the EXE's
-                    Properties → Digital Signatures, then choose Install Certificate → Current User → Trusted Root
-                    Certification Authorities.</p>
-                <p>Only install a certificate from a publisher you trust. This adds trust for that publisher's
-                    signatures; SmartScreen or antivirus warnings may still appear.</p>
-            </details>
-            <div class="setup-note"><i class="fa fa-info-circle"></i> Ask the host owner for an invitation link or code.
-                Hosts are not listed publicly.</div>
-            <div class="modal-actions setup-actions">
-                <button type="button" class="btn btn-ghost" onclick="hideSetupModal()">Close</button>
             </div>
         </article>
     </div>

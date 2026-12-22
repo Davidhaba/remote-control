@@ -161,7 +161,7 @@ body.screen-active .connect-header {
 
 .account-actions {
     display: flex;
-    gap: 8px;
+    gap: 10px;
     margin-top: 14px;
 }
 
@@ -236,7 +236,7 @@ body.screen-active .connect-header {
 .aside-kicker,
 .section-kicker {
     color: var(--accent-strong);
-    font-size: 10px;
+    font-size: 16px;
     font-weight: 800;
     letter-spacing: 0.18em;
     text-transform: uppercase;
@@ -347,7 +347,7 @@ body.screen-active .connect-header {
     font-size: 12px;
     line-height: 1.5;
     overflow-wrap: anywhere;
-    resize: vertical;
+    resize: none;
 }
 
 #invitationInput:focus {
@@ -927,11 +927,12 @@ body.screen-active .connect-header {
 .modal-content,
 .connection-overlay-card {
     width: min(420px, calc(100vw - 24px));
-    padding: 22px 20px;
+    padding: 0;
     border-radius: 16px;
     background: rgba(19, 25, 27, 0.96);
     border: 1px solid var(--border);
     box-shadow: var(--shadow);
+    overflow: hidden;
 }
 
 .modal-content {
@@ -950,16 +951,28 @@ body.screen-active .connect-header {
     overflow: auto;
 }
 
-.setup-modal-header {
+.modal-header {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
+    position: sticky;
+    top: 0;
+    background: rgba(19, 25, 27, 0.7);
+    backdrop-filter: blur(7px);
     gap: 16px;
+    padding: 10px 12px;
     margin-bottom: 20px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 0 0 7px 7px;
 }
 
-.setup-modal-header h2 {
-    margin-top: 6px;
+.modal-body {
+    padding: 0 20px 20px;
+}
+
+#accountModalTitle {
+    display: grid;
+    place-items: center;
 }
 
 .modal-close {
@@ -2107,7 +2120,7 @@ body:not(.screen-active) #screenHeader {
 
     .aside-kicker,
     .section-kicker {
-        font-size: 9px;
+        font-size: 14px;
         letter-spacing: 0.15em;
     }
 
