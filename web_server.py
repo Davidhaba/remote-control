@@ -129,9 +129,27 @@ def _origin_allowed(origin):
         return False
     normalized = origin.rstrip('/')
     allowed = _configured_origins()
-    if not allowed:
-        allowed = [request.host_url.rstrip('/')]
-    return normalized in allowed
+    return normalized in allowed or normalized == request.host_url.rstrip('/')
+
+
+def _socket_origin_allowed(origin, environ):
+    if not origin:
+        return True
+    trusted_proxy_scheme = (
+        environ.get('HTTP_X_FORWARDED_PROTO', '').split(',')[0].strip()
+        if app.config['TRUST_PROXY'] else ''
+    )
+    public_scheme = urlsplit(app.config['PUBLIC_ORIGIN'] or '').scheme
+    scheme = trusted_proxy_scheme or public_scheme or environ.get('wsgi.url_scheme', '')
+    trusted_proxy_host = (
+        environ.get('HTTP_X_FORWARDED_HOST', '').split(',')[0].strip()
+        if app.config['TRUST_PROXY'] else ''
+    )
+    host = trusted_proxy_host or environ.get('HTTP_HOST', '')
+    request_origin = f'{scheme}://{host}' if scheme and host else ''
+    return origin.rstrip('/') in _configured_origins() or (
+        request_origin and origin.rstrip('/') == request_origin.rstrip('/')
+    )
 
 
 def _read_ice_servers():
@@ -159,6 +177,7 @@ app = Flask(__name__)
 app.config.update(
     PUBLIC_ORIGIN=_public_origin(),
     CLIENT_ORIGIN=_client_origin(),
+    TRUST_PROXY=os.environ.get('RTC_TRUST_PROXY') == '1',
     SECRET_KEY=os.environ.get('RTC_SECRET_KEY') or secrets.token_hex(32),
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE='Strict',
@@ -178,7 +197,7 @@ app.config.update(
     CERTIFICATE_DOWNLOAD_URL=_download_url('RTC_CERTIFICATE_DOWNLOAD_URL',
         'https://github.com/Davidhaba/remote-control/releases/download/certificate/RemoteControlCertificate.crt'),
 )
-if os.environ.get('RTC_TRUST_PROXY') == '1':
+if app.config['TRUST_PROXY']:
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 _FIREBASE_APP = None
@@ -328,7 +347,7 @@ def _account_from_request():
 
 socketio = SocketIO(
     app, async_mode=ASYNC_MODE, logger=False, engineio_logger=False,
-    cors_allowed_origins=_configured_origins() or None,
+    cors_allowed_origins=_socket_origin_allowed,
     max_http_buffer_size=128 * 1024, ping_interval=25, ping_timeout=20,
     http_compression=False,
 )
