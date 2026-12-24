@@ -97,6 +97,8 @@ Open `http://127.0.0.1:5000` and start the host with `--relay http://127.0.0.1:5
 
 With the listed dependencies, direct startup uses gevent. Production deployments need HTTPS and **one process/replica**, because host registrations, pending authentication, and session state are held in memory. The relay forwards OPAQUE messages and WebRTC signaling but does not receive invitation codes. Host, relay, and browser client must use compatible protocol versions.
 
+Set `RTC_PUBLIC_ORIGIN` to the exact public HTTPS origin when the relay is served through a custom domain, for example `https://rc.example.com`. Forwarded proxy headers are ignored by default; set `RTC_TRUST_PROXY=1` only when every request reaches the relay through a trusted proxy.
+
 See [relay deployment and protocol](docs/relay.md) for Linux/Gunicorn startup, reverse-proxy settings, cookies, registration controls, and download configuration.
 
 ### STUN and TURN
